@@ -21,6 +21,11 @@ Problem: Pi settles the run whenever the model replies with text and no tool cal
 On multi-step work that means typing "continue" at every phase summary — or adding
 unbounded auto-retry that burns tokens or walks past a decision that needs a human.
 
+In our own production session replays: 346 of 495 plain-text stops were followed by
+a manual "continue"; 60% of "done/blocked" stops needed a push; 198 of 287 context
+compactions were followed by a manual continue. So this package targets each of
+those failure modes with a bounded, deterministic rule instead of one global retry.
+
 What's in the package (3 independent extensions, opt-in together):
 
 1. auto-continue — hooks agent_before_settle / turn_end / agent_settled.
