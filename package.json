@@ -31,6 +31,7 @@
   "files": [
     "extensions",
     "tests",
+    "docs",
     "README.md",
     "LICENSE",
     "CHANGELOG.md"

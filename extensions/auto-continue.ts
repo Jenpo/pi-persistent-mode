@@ -23,8 +23,8 @@
  * - 续跑指令显式保留付费/删除/发布/凭证/跨机写入/owner 决策门；
  * - 不切换模型、不重建上下文、不伪造进度；
  * - 被用户中断（outcome=aborted）或护栏 abort 时不复活；
- * - 每个用户轮最多 `PI_AUTO_CONTINUE_MAX` 次（默认 24），墙钟上限 120 分钟，
- *   连续 3 次零进展即停；`/autocontinue off` 随时关。
+ * - 每个用户轮最多 `PI_AUTO_CONTINUE_MAX` 次（默认 40），墙钟上限 240 分钟，
+ *   连续 2 次零进展即停；`/autocontinue off` 随时关。
  *
  * 关闭方式：`/autocontinue off`，或环境变量 `PI_AUTO_CONTINUE=off`。
  */
@@ -1498,7 +1498,7 @@ export function taskInputKind(text: string): "ignore" | "resume" | "supplement" 
 // 位置固定，owner/审计脚本可 cat 看当前状态；写失败一律 fail-open（不因落盘问题挡住工作）。
 // 2026-11-01: env 隔离（R6/R11: 测试 e2e 曾写穿生产 latch 文件）。惰性求值——env 可能在模块加载后才被设置。
 const stopLatchFile = () =>
-  `${process.env.PI_AUTO_CONTINUE_STATE_DIR ?? `${process.env.HOME ?? ""}/.local/state/s8`}/agent-stop-latch.json`;
+  join(process.env.PI_AUTO_CONTINUE_STATE_DIR || join(homedir(), ".pi", "agent", "state", "auto-continue"), "agent-stop-latch.json");
 
 export function loadStopLatch(): StopLatch | null {
   try {

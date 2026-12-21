@@ -12,3 +12,5 @@ Initial public release.
 - `ralph-loop-guard`: promise-driven loop guard with `/ralph-loop` and
   `/ralph-stop`.
 - Isolated unit tests: 17 passing.
+- Documentation: README, configuration reference, architecture notes, and
+  community announcement drafts under `docs/`.
