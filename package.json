@@ -1,0 +1,47 @@
+{
+  "name": "pi-persistent-mode",
+  "version": "1.0.0",
+  "description": "Persistent mode for Pi: bounded auto-continue on settle, background task tools with completion wake-ups, and a Ralph-style promise loop guard.",
+  "keywords": [
+    "pi-package",
+    "pi",
+    "pi-extension",
+    "persistent-mode",
+    "auto-continue",
+    "background-tasks",
+    "ralph-loop"
+  ],
+  "license": "MIT",
+  "author": "Jenpo",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Jenpo/pi-persistent-mode.git"
+  },
+  "homepage": "https://github.com/Jenpo/pi-persistent-mode#readme",
+  "bugs": {
+    "url": "https://github.com/Jenpo/pi-persistent-mode/issues"
+  },
+  "pi": {
+    "extensions": [
+      "./extensions/auto-continue.ts",
+      "./extensions/background-tasks.ts",
+      "./extensions/ralph-loop-guard.ts"
+    ]
+  },
+  "files": [
+    "extensions",
+    "tests",
+    "README.md",
+    "LICENSE",
+    "CHANGELOG.md"
+  ],
+  "scripts": {
+    "test": "PI_AUTO_CONTINUE=auto PI_AUTO_CONTINUE_STATE_DIR=/tmp/pi-persistent-mode-test-$$ PI_BG_TASKS_DIR=/tmp/pi-persistent-mode-bg-$$ node --experimental-strip-types --test tests/*.test.ts"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": ">=1.4.0"
+  }
+}

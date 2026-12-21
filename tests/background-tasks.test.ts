@@ -1,0 +1,109 @@
+// 2026-12-19 MVP-2: background-tasks 生命周期 / 幂等通知 / orphaned 不得冒充 completed
+import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+const dir = mkdtempSync(join(tmpdir(), "pi-bg-"));
+process.env.PI_BG_TASKS_DIR = dir;
+process.env.PI_BG_NOTIFY = "1";
+
+const mod = await import("../extensions/background-tasks.ts");
+const install = mod.default;
+const { spawnTask, readTask, listTasks, reconcile, isTerminal, pidAlive, writeTaskForTest } = mod as any;
+
+// install with fake pi
+const tools = new Map<string, any>();
+const hooks = new Map<string, Function[]>();
+const sent: any[] = [];
+const pi: any = {
+  on: (ev: string, fn: Function) => hooks.set(ev, [...(hooks.get(ev) || []), fn]),
+  registerTool: (def: any) => tools.set(def.name, def),
+  sendMessage: (msg: any, opts: any) => sent.push({ msg, opts }),
+  appendEntry: () => {},
+};
+install(pi);
+for (const n of ["bg_run", "bg_status", "bg_kill", "bg_watch"]) assert.ok(tools.has(n), `missing tool ${n}`);
+
+const ctx: any = { hasUI: true, sessionManager: { getSessionId: () => "sid-bg-test" } };  // 2026-12-19: hasUI 门——测试模拟 TUI 有 UI 场景
+const call = (name: string, params: any) => tools.get(name).execute("tc", params, undefined, undefined, ctx);
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+// 1) success task → completed exit 0 + output readable via bg_status
+const r1 = await call("bg_run", { command: "echo hello-bg; echo err-line >&2; exit 0", label: "ok" });
+const id1 = JSON.parse(r1.content[0].text).task_id;
+assert.match(id1, /^bg-/);
+let t1: any = null;
+for (let i = 0; i < 40; i++) {
+  const s = JSON.parse((await call("bg_status", { id: id1 })).content[0].text);
+  if (s.status !== "running") { t1 = s; break; }
+  await sleep(100);
+}
+assert.equal(t1?.status, "completed", "exit 0 必须收口为 completed");
+assert.equal(t1?.exit_code, 0);
+assert.match(t1?.stdout_tail, /hello-bg/);
+assert.match(t1?.stderr_tail, /err-line/);
+
+// 2) failure task → failed exit 3（不是 completed）
+const r2 = await call("bg_run", { command: "echo boom; exit 3" });
+const id2 = JSON.parse(r2.content[0].text).task_id;
+let t2: any = null;
+for (let i = 0; i < 40; i++) {
+  const s = JSON.parse((await call("bg_status", { id: id2 })).content[0].text);
+  if (s.status !== "running") { t2 = s; break; }
+  await sleep(100);
+}
+assert.equal(t2?.status, "failed");
+assert.equal(t2?.exit_code, 3);
+assert.match(t2?.stdout_tail, /boom/);
+
+// 3) timeout → timed_out 且进度组被杀
+const r3 = await call("bg_run", { command: "sleep 5", timeout_ms: 250 });
+const id3 = JSON.parse(r3.content[0].text).task_id;
+let t3: any = null;
+for (let i = 0; i < 40; i++) {
+  const s = JSON.parse((await call("bg_status", { id: id3 })).content[0].text);
+  if (s.status !== "running") { t3 = s; break; }
+  await sleep(100);
+}
+assert.equal(t3?.status, "timed_out");
+
+// 4) cancel → cancelled
+const r4 = await call("bg_run", { command: "sleep 5" });
+const id4 = JSON.parse(r4.content[0].text).task_id;
+const k = JSON.parse((await call("bg_kill", { id: id4 })).content[0].text);
+assert.equal(k.status, "cancelled");
+
+// 5) orphan：pid 已死且没有退出码 → orphaned，绝不 completed
+const id5 = "bg-orphan-test";
+const d5 = join(dir, id5);
+const fs = await import("node:fs");
+fs.mkdirSync(d5, { recursive: true });
+const orphan = {
+  id: id5, label: "orphan", command: "true", session_id: "sid-bg-test", cwd: dir, pid: 999999,
+  status: "running", exit_code: null, started_at: Date.now(), finished_at: null, timeout_ms: null,
+  stdout_path: join(d5, "stdout.log"), stderr_path: join(d5, "stderr.log"), exit_path: join(d5, "exit_code"),
+  notified: false, event_id: null,
+};
+fs.writeFileSync(join(d5, "task.json"), JSON.stringify(orphan));
+const fixed = reconcile(orphan);
+assert.equal(fixed.status, "orphaned", "没退出码的死进程必须 orphaned");
+assert.equal(fixed.exit_code, null);
+assert.ok(isTerminal("orphaned"));
+
+// 6) 通知幂等：sweep 两次只发一条；event_id 复用
+await hooks.get("session_start")![0]({}, ctx);
+const n1 = sent.filter((x) => x.msg?.details?.event_id === `bg-orphan-test:orphaned`).length;
+// 再手动 dump + sweep：simulate tick by calling session_start again
+await hooks.get("session_start")![0]({}, ctx);
+const n2 = sent.filter((x) => x.msg?.details?.event_id === `bg-orphan-test:orphaned`).length;
+assert.equal(n1, 1, "orphaned 应通知一次");
+assert.equal(n2, 1, "已通知任务不得重复通知（幂等）");
+assert.ok(sent.some((x) => /后台任务通知/.test(String(x.msg?.content)) && x.opts?.triggerTurn === true && x.opts?.deliverAs === "followUp"));
+
+// 7) 状态迁移非法：terminal 不再变
+const again = reconcile(fixed);
+assert.equal(again.status, "orphaned");
+
+rmSync(dir, { recursive: true, force: true });
+console.log("PASS: background-tasks 生命周期/超时/取消/orphan/幂等通知");
