@@ -1279,6 +1279,41 @@ assert.equal(
   decideContinuation({ ...base, pendingTodos: 0, lastText: "DONE: 夜间渲染作业仍在等待 WP 设备恢复。", doneRunningNudged: true }).reason,
   "done",
 );
+// 2026-12-22 误拦警告优化：todo 长期不降但正文明确在等外部条件 → 先登记 bg_watch，登记后安静收口
+{
+  const waitStatus = "▸ 现状（15:20 CST）：WP 仍 offline（Host is down），窗口外只探测不落写。todo #7 已按现状重写。";
+  assert.equal(
+    decideContinuation({ ...base, pendingTodos: 2, todoNoProgress: true, todoProgressNudged: true, lastText: waitStatus }).reason,
+    "wait_register",
+  );
+  assert.equal(
+    decideContinuation({ ...base, pendingTodos: 2, todoNoProgress: true, todoProgressNudged: true, waitRegisterNudged: true, lastText: waitStatus }).reason,
+    "external_wait",
+  );
+  assert.equal(
+    decideContinuation({ ...base, pendingTodos: 2, todoNoProgress: true, todoProgressNudged: true, waitRegisterNudged: true, bgRunning: 1, lastText: waitStatus }).reason,
+    "bg_wait",
+  );
+  // 不是等待的普通 todo 停滞仍按原警告门停下
+  assert.equal(
+    decideContinuation({ ...base, pendingTodos: 2, todoNoProgress: true, todoProgressNudged: true, lastText: "还在检查代码，暂无结论。" }).reason,
+    "todo_no_progress_unrefreshed",
+  );
+}
+// 2026-12-22：剩余 todo 明确等未来时间窗/触发条件时，DONE 安静收口（不误报 todo 未清）
+{
+  const waitTodoDone =
+    "▸ 看板对齐：#8 保持 pending，description 已写明触发条件（日期 ≥ 12-27 且 owner 授权预算后重开）。\nDONE: todo 已对齐";
+  assert.equal(decideContinuation({ ...base, pendingTodos: 1, lastText: waitTodoDone }).reason, "done_wait");
+  assert.equal(
+    decideContinuation({ ...base, pendingTodos: 1, lastText: waitTodoDone, doneWithPendingNudged: true }).reason,
+    "done_wait",
+  );
+  assert.equal(
+    decideContinuation({ ...base, pendingTodos: 1, lastText: "DONE: 本段完成，但还有一条待办没处理。" }).reason,
+    "done_pending_todos",
+  );
+}
 // 非等待的 BLOCKED 不应被误判成 wait_register
 assert.equal(
   decideContinuation({ ...base, lastText: "BLOCKED: 等独立复验" }).reason,

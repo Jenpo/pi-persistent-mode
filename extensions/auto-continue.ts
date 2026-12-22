@@ -443,6 +443,9 @@ export function envOverrideActive(mode: string, userToggled: boolean, enabled: b
 export const WAIT_HINT = /等待?(?:下载|传输|上传|构建|编译|渲染|训练|同步|复制|拷贝|任务|进程|完成|结果|服务|重启|启动|就绪|生效|窗口|索引|审核|部署)|下载(?:中|完成后|进度)|传输(?:时间|中)|预计(?:还需|还要|剩余)|还需(?:约)?\s*\d+(?:\.\d+)?\s*(?:分钟|小时|min|h)|正在(?:下载|传输|构建|编译|渲染|训练|同步)|(?:到达|达到)终态后|完成后(?:即|再|会|自动)|waiting\s+for|until\s+.*(?:finish|complete|ready)|(?:设备|WP|worker|主机|服务|GPU)[^。\n]{0,12}(?:离线|不可达|睡眠|休眠|连不上)|离线[^。\n]{0,12}(?:唤醒|恢复|解锁)|Host is down|白班窗口|夜窗|窗口外|QUEUED(?:_[A-Z]+)?|运行中|仍在运行|还在运行|正在运行|step\s*\d+\s*\/\s*\d+|device[- ]side\s+wait|设备侧等待|解锁后|恢复后|等待?[^。\n]{0,12}(?:恢复|解锁|可用|重连|醒来|唤醒|放行)|等\s*\d{1,2}[:：]\d{0,2}/i;
 /** 等待条件已经结束/放行：先剔除再判 WAIT_HINT，避免「夜窗已于 07:00 结束」被当成仍在等。 */
 export const WAIT_ENDED = /(?:夜窗|白班窗口|窗口|离线|不可达|训练|进程|任务)[^。\n]{0,16}(?:已|已经)?(?:结束|放行|完成|恢复|过期|解除|退出|停止|不在运行)/g;
+/** 剩余待办明确是在等未来时间窗/触发条件（不是漏做）：DONE 时可安静收口，不再当成 todo 未清。 */
+export const PENDING_WAIT =
+  /触发条件|等待(?:时间窗|窗口|日期|授权|到)|时间窗|最早\s*\d{1,2}[-/月]|日期\s*[≥>=]|到期(?:后|再)|等[^。\n]{0,16}(?:后|再)(?:跑|做|重新|推进|处理)|保持\s*pending|保留[^。\n]{0,6}pending|pending[^。\n]{0,24}(?:等|触发|时间|日期)/i;
 /** 2026-12-19：todo 提醒默认只给模型看（display:false），`PI_TODO_NUDGE_DISPLAY=1` 恢复显示。 */
 export const TODO_NUDGE_DISPLAY = process.env.PI_TODO_NUDGE_DISPLAY === "1";
 /** 2026-12-19：状态栏停因说人话。 */
@@ -450,6 +453,7 @@ export const STOP_LABEL: Record<string, string> = {
   done: "已完成", done_long_run_settled: "已完成", done_unverified: "完成但未验收", done_verify_failed: "验收失败",
   done_with_pending_todos: "完成但 todo 未清", bg_wait: "后台等待中（完成会自动唤醒）", blocker: "受阻",
   authorization_ask: "等你授权", owner_question_repeat: "等你回答", pacing_stop: "你让停", stop_latched: "停止锁",
+  done_wait: "已完成（剩余待办等外部条件）", external_wait: "外部条件等待中",
   disabled: "自动续跑关闭", budget: "续跑次数用完", wall_clock: "超时", no_progress: "无进展熔断", wave_none_fuse: "空转熔断",
   "outcome:error": "出错", settled: "本段结束", rotate_session: "已轮转新会话", subagent_pending: "等子代理",
 };
@@ -754,6 +758,8 @@ export function decideContinuation(input: ContinuationInput): ContinuationDecisi
   if (input.outcome !== "completed") return { action: "stop", reason: `outcome:${input.outcome}` };
 
   const text = input.lastText ?? "";
+  // 外部条件等待（设备离线/定时窗口/训练运行中等）；已结束的等待措辞先剔除。
+  const waitingNow = WAIT_HINT.test(text.replace(WAIT_ENDED, ""));
 
   // 非 D4 的 owner 问句先纠正一次，不把技术/方案/业务选择交回 owner（最多纠正两次）。
   if (input.ownerQuestion) {
@@ -819,6 +825,14 @@ export function decideContinuation(input: ContinuationInput): ContinuationDecisi
     return { action: "stop", reason: "todo_never_started_unrefreshed" };
   }
   if (input.pendingTodos > 0 && input.todoNoProgress) {
+    // 2026-12-22：todo 长期不降是因为在等外部条件（设备离线/夜窗/训练运行中）时，
+    // 旧逻辑反复警告「todo 未与真实进度对齐」并停机；改为先要求 bg_watch 登记，
+    // 登记过仍等待就按 external_wait 安静收口（不是失败警告）。
+    if (waitingNow) {
+      if ((input.bgRunning ?? 0) > 0) return { action: "stop", reason: "bg_wait" };
+      if (!input.waitRegisterNudged) return { action: "continue", reason: "wait_register" };
+      return { action: "stop", reason: "external_wait" };
+    }
     if (!input.todoProgressNudged) return { action: "continue", reason: "todo_no_progress" };
     return { action: "stop", reason: "todo_no_progress_unrefreshed" };
   }
@@ -861,6 +875,9 @@ export function decideContinuation(input: ContinuationInput): ContinuationDecisi
     // 改过文件还没验收：先验收，再谈对齐 todo。
     if (input.dirty && !input.verified && !input.verifyNudged && !NO_VERIFY_EXPLANATION.test(text))
       return { action: "continue", reason: "verify_first" };
+    // 2026-12-22：剩余 todo 明确是未来时间窗/触发条件等待时，DONE 已把触发条件写进
+    // description 即为正确收口；旧逻辑还要求 owner 再打确认并标成「todo 未清」误拦。
+    if (PENDING_WAIT.test(text) && /pending|待办|todo/i.test(text)) return { action: "stop", reason: "done_wait" };
     if (!input.doneWithPendingNudged) return { action: "continue", reason: "done_pending_todos" };
     return { action: "stop", reason: "done_with_pending_todos" };
   }
@@ -1747,6 +1764,7 @@ export default function autoContinue(pi: ExtensionAPI) {
   let limitNotified = false;
   /** 2026-11-20: 本段是否真跑过浏览器/窗口类动作（browser 作用域锁只对它生效）。 */
   let browserTouched = false;
+  let toolsSinceBrowserTouch = 0;
   /** 2026-11-19: 停止/禁令锁挡掉续跑时必须说出来。此前 stop_latched 只写 telemetry，界面上什么都没有——
    * 本次会话实测：锁从上一会话粘到 24h，6 次 decision_stop 全是 stop_latched，agent 与 owner 都不知道
    * 续跑已被关闭，于是表现为「只说不干」。每把锁只提示一次，避免刷屏。 */
@@ -1881,6 +1899,7 @@ export default function autoContinue(pi: ExtensionAPI) {
     waveNoneStreak = 0;
     limitNotified = false;
     browserTouched = false;
+    toolsSinceBrowserTouch = 0;
     questionNudged = false;
     errorNudged = false;
     errorNudges = 0;
@@ -2197,7 +2216,12 @@ export default function autoContinue(pi: ExtensionAPI) {
     // 2026-12-20 research_skipped：本轮真调过检索工具就不再纠正。
     if (researchAsked && !researchUsed && isResearchCall(String(event?.toolName ?? ""), args)) researchUsed = true;
     // browser 锁只在真碰过浏览器动作时挡（见 touchesBrowser 注释）。
-    if (touchesBrowser(String(event?.toolName ?? ""), args)) browserTouched = true;
+    if (touchesBrowser(String(event?.toolName ?? ""), args)) {
+      browserTouched = true;
+      toolsSinceBrowserTouch = 0;
+    } else if (browserTouched) {
+      toolsSinceBrowserTouch += 1;
+    }
     // 项目归属：按工具自己的工作目录/路径推；推不出就沿用最近一次（同一会话通常在同一项目里干活）。
     const where = projectOf(event);
     if (where) currentProject = where;
@@ -2506,7 +2530,9 @@ export default function autoContinue(pi: ExtensionAPI) {
       pacingStop,
       stopLatched: stopLatch?.active === true && !latchExpired(stopLatch),
       latchScope: stopLatch?.scope ?? "global",
-      browserTouched,
+      // 2026-12-22：browser 锁只挡「当前还在做浏览器动作」的段；同轮早先碰过浏览器、
+      // 之后已转去写代码/跑测试 6+ 个工具时，不再用陈旧标记冻住无关长任务（误拦警告源）。
+      browserTouched: browserTouched && toolsSinceBrowserTouch <= 6,
       questionNudged,
       dirty,
       verified,
@@ -2733,6 +2759,9 @@ export default function autoContinue(pi: ExtensionAPI) {
       }
       if (decision.reason === "bg_wait" && uiOk(ctx)) {
         notifyCtx(ctx, `后台任务在跑（${bgRunning} 个）：已让出续跑，完成通知会自动唤醒本会话核对产物`, "info");
+      }
+      if (decision.reason === "external_wait" && uiOk(ctx)) {
+        notifyCtx(ctx, "外部条件未满足：已安静收尾（不是故障）；建议用 bg_watch 登记条件，满足后自动唤醒", "info");
       }
       if ((decision.reason === "subagent_pending" || decision.reason === "done_with_pending_subagent") && ctx?.hasUI) {
         notifyCtx(ctx, `子代理未回收：${[...pendingSubagents].join(", ")}`, "warning");

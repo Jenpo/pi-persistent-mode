@@ -24,6 +24,18 @@
   automatic wake-up) instead of stopping as a plain blocker. Completed/ended
   wait phrases are stripped first so a finished window is not misread as still
   waiting.
+- Reduce false-block warnings found in Pi session transcripts:
+  - `todo_no_progress` on a task that is explicitly waiting on an external
+    condition now routes once to `wait_register` (register `bg_watch`), then
+    settles quietly as `external_wait` instead of warning
+    `todo_no_progress_unrefreshed`.
+  - `DONE` with remaining todos that explicitly describe a future time window /
+    trigger condition settles as `done_wait` instead of warning
+    `done_with_pending_todos`.
+  - Browser-scoped stop latch only counts as touched if browser actions occurred
+    recently in the current segment (within 6 non-browser tools); older browser
+    work no longer freezes unrelated long-task continuations with a stale
+    `stop_latched` warning.
 
 ## 1.0.0 - 2026-12-21
 
