@@ -1010,7 +1010,7 @@ assert.equal(decideContinuation({ ...base, pendingTodos: 0, lastText: "DONE: 全
     "行首项目符号 BLOCKED 仍是 blocker",
   );
   assert.equal(
-    decideContinuation({ ...base, pendingTodos: 0, blockerNudged: true, lastText: "BLOCKED: 等外部恢复" }).reason,
+    decideContinuation({ ...base, pendingTodos: 0, blockerNudged: true, waitRegisterNudged: true, lastText: "BLOCKED: 等外部恢复" }).reason,
     "blocker",
   );
 }
@@ -1254,6 +1254,36 @@ for (const d4 of [
   assert.equal(detectOwnerQuestion(d4), false, `真 D4 不应降级为自决: ${d4}`);
   assert.equal(isD4Sentence(d4), true, `isD4Sentence 真 D4: ${d4}`);
 }
+// 2026-12-22 残余限制优化：设备离线/训练运行中/定时窗口属于「等外部条件」，先要求 bg_watch 登记再收口
+for (const waitText of [
+  "BLOCKED: WP 离线且远程唤醒通路断裂，本轮无新增可执行动作。",
+  "BLOCKED: 训练仍在运行（step 1284 / 2500），等达到 2500 再验收。",
+  "BLOCKED: 当前为白班窗口，4 集 QUEUED_GPU_BUSY，夜窗 20:00 放行。",
+]) {
+  assert.equal(
+    decideContinuation({ ...base, pendingTodos: 0, lastText: waitText }).reason,
+    "wait_register",
+    `外部等待应先登记 bg_watch: ${waitText}`,
+  );
+  assert.equal(
+    decideContinuation({ ...base, pendingTodos: 0, lastText: waitText, waitRegisterNudged: true }).reason,
+    "blocker_nudge",
+    `已提醒过登记则走正常分支: ${waitText}`,
+  );
+}
+assert.equal(
+  decideContinuation({ ...base, pendingTodos: 0, lastText: "DONE: 夜间渲染作业仍在等待 WP 设备恢复。" }).reason,
+  "done_still_running",
+);
+assert.equal(
+  decideContinuation({ ...base, pendingTodos: 0, lastText: "DONE: 夜间渲染作业仍在等待 WP 设备恢复。", doneRunningNudged: true }).reason,
+  "done",
+);
+// 非等待的 BLOCKED 不应被误判成 wait_register
+assert.equal(
+  decideContinuation({ ...base, lastText: "BLOCKED: 等独立复验" }).reason,
+  "blocker_nudge",
+);
 // 非 D4 的 BLOCKED 仍走原 blocker 分支；真 D4 的 BLOCKED 仍被门挡住
 assert.equal(
   decideContinuation({ ...base, pendingTodos: 2, lastText: "BLOCKED: 需要你确认是否删除旧数据", blockerNudged: true }).reason,

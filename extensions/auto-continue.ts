@@ -440,7 +440,9 @@ export function envOverrideActive(mode: string, userToggled: boolean, enabled: b
   return String(mode).toLowerCase() === "off" && !userToggled && !enabled && String(content ?? "").trim().toLowerCase() === "auto";
 }
 /** 2026-12-19：BLOCKED 正文是在等（下载/传输/外部任务/服务就绪）而不是阻塞。 */
-export const WAIT_HINT = /等待?(?:下载|传输|上传|构建|编译|渲染|训练|同步|复制|拷贝|任务|进程|完成|结果|服务|重启|启动|就绪|生效|窗口|索引|审核|部署)|下载(?:中|完成后|进度)|传输(?:时间|中)|预计(?:还需|还要|剩余)|还需(?:约)?\s*\d+(?:\.\d+)?\s*(?:分钟|小时|min|h)|正在(?:下载|传输|构建|编译|渲染|训练|同步)|(?:到达|达到)终态后|完成后(?:即|再|会|自动)|waiting\s+for|until\s+.*(?:finish|complete|ready)/i;
+export const WAIT_HINT = /等待?(?:下载|传输|上传|构建|编译|渲染|训练|同步|复制|拷贝|任务|进程|完成|结果|服务|重启|启动|就绪|生效|窗口|索引|审核|部署)|下载(?:中|完成后|进度)|传输(?:时间|中)|预计(?:还需|还要|剩余)|还需(?:约)?\s*\d+(?:\.\d+)?\s*(?:分钟|小时|min|h)|正在(?:下载|传输|构建|编译|渲染|训练|同步)|(?:到达|达到)终态后|完成后(?:即|再|会|自动)|waiting\s+for|until\s+.*(?:finish|complete|ready)|(?:设备|WP|worker|主机|服务|GPU)[^。\n]{0,12}(?:离线|不可达|睡眠|休眠|连不上)|离线[^。\n]{0,12}(?:唤醒|恢复|解锁)|Host is down|白班窗口|夜窗|窗口外|QUEUED(?:_[A-Z]+)?|运行中|仍在运行|还在运行|正在运行|step\s*\d+\s*\/\s*\d+|device[- ]side\s+wait|设备侧等待|解锁后|恢复后|等待?[^。\n]{0,12}(?:恢复|解锁|可用|重连|醒来|唤醒|放行)|等\s*\d{1,2}[:：]\d{0,2}/i;
+/** 等待条件已经结束/放行：先剔除再判 WAIT_HINT，避免「夜窗已于 07:00 结束」被当成仍在等。 */
+export const WAIT_ENDED = /(?:夜窗|白班窗口|窗口|离线|不可达|训练|进程|任务)[^。\n]{0,16}(?:已|已经)?(?:结束|放行|完成|恢复|过期|解除|退出|停止|不在运行)/g;
 /** 2026-12-19：todo 提醒默认只给模型看（display:false），`PI_TODO_NUDGE_DISPLAY=1` 恢复显示。 */
 export const TODO_NUDGE_DISPLAY = process.env.PI_TODO_NUDGE_DISPLAY === "1";
 /** 2026-12-19：状态栏停因说人话。 */
@@ -765,7 +767,7 @@ export function decideContinuation(input: ContinuationInput): ContinuationDecisi
     // ② 只是在等却没登记 → 先纠正一次：用 bg_watch 登记条件；D4 真门不走这两条。
     const d4 = isD4Sentence(lastProtocolLine(text));
     if (!d4 && (input.bgRunning ?? 0) > 0) return { action: "stop", reason: "bg_wait" };
-    if (!d4 && WAIT_HINT.test(text) && !input.waitRegisterNudged)
+    if (!d4 && WAIT_HINT.test(text.replace(WAIT_ENDED, "")) && !input.waitRegisterNudged)
       return { action: "continue", reason: "wait_register" };
     if (!input.blockerNudged) return { action: "continue", reason: "blocker_nudge" };
     // 2026-11-28：BLOCKED 后 owner 手动「继续」占 26%。只放宽「显式下一步 + 仍有未完项」这一种：
@@ -874,7 +876,7 @@ export function decideContinuation(input: ContinuationInput): ContinuationDecisi
       return { action: "continue", reason: "done_contradiction" };
     // 2026-12-20：DONE 但正文说还有进程/下载/训练在跑，且本会话没有登记后台任务
     // → 纠正一次去 bg_watch（完成会自动唤醒），而不是让 owner 隔一会儿手打「继续」看结果。已有后台任务在跑则不拦（事件会唤醒）。
-    const runText = text.replace(RUNNING_NEGATED, "");
+    const runText = text.replace(RUNNING_NEGATED, "").replace(WAIT_ENDED, "");
     if ((RUNNING_HINT.test(runText) || WAIT_HINT.test(runText)) && (input.bgRunning ?? 0) === 0 && !input.doneRunningNudged)
       return { action: "continue", reason: "done_still_running" };
     // 2026-12-20：owner 这轮要外搜/调研，DONE 时本轮一次检索工具都没调
@@ -1346,7 +1348,7 @@ export function nudge(
       "- 复核 todo 是否真的清零：仍有可验收单元就继续推进；确实全部验收完就再写一次 `DONE: <结论>`（并在正文给出验收命令与读数），空转两次即熔断。"],
     blocker_nudge: [head("你写了 BLOCKED：只挡住一件事，不是整个任务收工。"),
       "- 先把不受阻的部分做完（todo 里 pending/in_progress 的条目、其它验收项）；确实只剩受阻项，再写 `BLOCKED: <根因> <等什么>`。"],
-    wait_register: [head("你写了 BLOCKED，但内容是在等（下载/传输/外部任务/服务就绪），这不是阻塞。"),
+    wait_register: [head("你写了 BLOCKED，但内容是在等外部条件（下载/传输/外部任务/服务就绪/设备离线/定时窗口/训练运行中），这不是阻塞。"),
       "- 用 `bg_watch(check=<满足时 exit 0 的命令>, label, interval_s, max_hours)` 登记等待条件（长命令本身用 `bg_run`）；条件满足/超时会自动唤醒本会话，不需要 owner 打「继续」。",
       "- 登记后先做不依赖它的部分；确实没有别的可做，就写一句当前进度后结束本轮（不要 sleep 轮询，也不要再写 BLOCKED）。"],
     done_still_running: [head("你写了 DONE，但正文说还有进程/下载/训练在跑：结果还没出来，这不是收口。"),

@@ -17,6 +17,13 @@
   login/captcha, permission expansion, cross-machine or production writes,
   physical power actions) remain hard stops. Technical `NEED_DECISION:` lines
   also route to the self-decide nudge.
+- Broaden external-wait detection for `BLOCKED`/`DONE` texts: device offline or
+  unreachable (`WP`/host/service), sleep, scheduled windows (`白班窗口`/`夜窗`/
+  `QUEUED`), still-running training steps, and "waiting for recovery/release"
+  phrasings now route to the `wait_register` nudge (register `bg_watch` for an
+  automatic wake-up) instead of stopping as a plain blocker. Completed/ended
+  wait phrases are stripped first so a finished window is not misread as still
+  waiting.
 
 ## 1.0.0 - 2026-12-21
 
