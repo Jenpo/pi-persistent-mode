@@ -372,6 +372,9 @@ prevent decision inputs from being silently dropped.
   safety gates, and failure handling.
 - [Community announcement drafts](docs/COMMUNITY-POST.md) — posts for Pi Discord
   and GitHub releases.
+- [Production audit (2026-12)](docs/AUDIT-2026-12.md) — what real Pi long-task
+  sessions showed (stop/continue reasons, rotation repeat bug, todo nudge hit
+  rate) and the fixes derived from it.
 
 ## Compatibility
 

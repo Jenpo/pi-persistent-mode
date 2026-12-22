@@ -1491,6 +1491,8 @@ assert.equal(shouldRotateSession(rot({ ageMs: ROTATE_MAX_AGE_MS })), true, "8h �
 assert.equal(shouldRotateSession(rot({ compactions: 9, dirty: true, verified: false })), false, "改过未验收不得轮转");
 assert.equal(shouldRotateSession(rot({ compactions: 9, dirty: true, verified: true })), true, "已验收可转");
 assert.equal(shouldRotateSession(rot({ compactions: 9, pendingSubagents: 1 })), false, "子代理未回收不转");
+// 2026-12-22：已轮转过的会话不再重复触发（生产 7 天 66 次 rotate_session 里 62 次是重复拦截）。
+assert.equal(shouldRotateSession(rot({ compactions: 9, alreadyRotated: true })), false, "已轮转过不再重复转");
 
 // 2026-12-19: Pi 1.10 session id lives on ctx.sessionManager.getSessionId().
 // Previously ctx.sessionId was always undefined → rotation counter never wrote state.

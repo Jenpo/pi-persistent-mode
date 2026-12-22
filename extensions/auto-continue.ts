@@ -54,9 +54,12 @@ export interface RotateInput {
   dirty: boolean;
   verified: boolean;
   pendingSubagents: number;
+  /** 本会话已经轮转过（交接文件已写）：不再重复轮转，避免每次手动「继续」都被同一条件再次拦停。 */
+  alreadyRotated?: boolean;
 }
 
 export function shouldRotateSession(i: RotateInput): boolean {
+  if (i.alreadyRotated) return false;
   if (i.pendingSubagents > 0) return false;
   // 改过文件未过验收 = 验证还没收口，先让 verify_first 把活验完（评审条件③）。
   if (i.dirty && !i.verified) return false;
@@ -161,6 +164,10 @@ interface RotRec {
   compactions: number;
   first_seen: number;
   last_seen: number;
+  /** 2026-12-22（生产回放）：轮转已发生时间；非空则本会话不再触发轮转。 */
+  rotated_at?: number;
+  /** 轮转交接文件路径（审计用）。 */
+  rotated_handoff?: string;
 }
 
 function loadRotation(): Record<string, RotRec> {
@@ -2557,7 +2564,7 @@ export default function autoContinue(pi: ExtensionAPI) {
         const first = Number(rec?.first_seen || Date.now());
         const ageMs = Math.max(0, Date.now() - first);
         const compactions = Number(rec?.compactions || 0);
-        if (shouldRotateSession({ compactions, ageMs, dirty, verified, pendingSubagents: pendingSubagents.size })) {
+        if (shouldRotateSession({ compactions, ageMs, dirty, verified, pendingSubagents: pendingSubagents.size, alreadyRotated: Boolean(rec?.rotated_at) })) {
           const md = renderHandoff({
             sessionId: sid,
             goal: userGoal,
@@ -2577,6 +2584,16 @@ export default function autoContinue(pi: ExtensionAPI) {
             rotateHandoff = wrote;
             decision.action = "stop";
             decision.reason = "rotate_session";
+            // 2026-12-22：轮转是一次性交接——记下 rotated_at，否则同一会话每次手动「继续」
+            // 都会因同一条件再次 stop(rotate_session) 并覆盖同一份交接文件（7 天 66 次里 62 次是重复）。
+            const now = Date.now();
+            const rot = loadRotation();
+            const cur = rot[sid] ?? { compactions, first_seen: now, last_seen: now };
+            cur.rotated_at = now;
+            cur.rotated_handoff = wrote;
+            cur.last_seen = now;
+            rot[sid] = cur;
+            saveRotation(rot);
           }
         }
       }
@@ -2678,6 +2695,9 @@ export default function autoContinue(pi: ExtensionAPI) {
       }
       if (decision.reason === "rotate_session" && uiOk(ctx)) {
         notifyCtx(ctx, `会话已轮转：交接写入 ${rotateHandoff}；请开新会话读该文件继续（本会话停止自动续跑）`, "info");
+      }
+      if (decision.reason === "bg_wait" && uiOk(ctx)) {
+        notifyCtx(ctx, `后台任务在跑（${bgRunning} 个）：已让出续跑，完成通知会自动唤醒本会话核对产物`, "info");
       }
       if ((decision.reason === "subagent_pending" || decision.reason === "done_with_pending_subagent") && ctx?.hasUI) {
         notifyCtx(ctx, `子代理未回收：${[...pendingSubagents].join(", ")}`, "warning");

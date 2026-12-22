@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- Fix `rotate_session` repeatedly stopping the same session: persist
+  `rotated_at` and treat rotation as a one-time handoff per session.
+- Notify when stopping with `bg_wait`, so users know completion notifications
+  will wake the session.
+- Add `docs/AUDIT-2026-12.md` with aggregated production replay findings from
+  real Pi long-task sessions.
+
 ## 1.0.0 - 2026-12-21
 
 Initial public release.
