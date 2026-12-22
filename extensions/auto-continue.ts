@@ -341,7 +341,34 @@ const DONE = /\bDONE\b|mission\s+(?:complete|done)|全部完成|已经完成所�
 
 // D4 owner 门：命中即停；这些词出现在问句里也不允许自动续跑。
 // 2026-11-01 审计：验证码/扫码是真人动作门（qiita reCAPTCHA 实例），与凭证同级，不可自动代答。
-const D4_GATE = /付费|花钱|充值|购买|下单|删除|删掉|发布|公开|凭证|密钥|密码|权限|授权|跨机|生产环境|lease|验证码|扫码|人机验证/i;
+// 2026-12-22 残余限制审计：旧 D4_GATE 把「授权/批准/删除」等词一概当硬门，导致
+// 「授权修改配置/脚本/文件/开关」「批准技术变更」「是否授权 clone 并试跑」被停成 authorization_ask
+// （owner 手推 81 例里大量是技术/配置/脚本修改）。按 L0 自决边界拆成两层：
+// - D4_ALWAYS：真 D4（付费/耗券、不可逆删除重要内容/资产、公开发布/上线、凭证/登录/验证码、
+//   权限、跨机或生产写入、电源实体、lease），任何措辞下都硬停；
+// - 授权/批准/删除 只在对纯技术对象（代码/配置/脚本/文件/开关/方案/测试/部署到本地等）且
+//   不含 D4_ALWAYS 信号时视为技术决策 —— 交给 owner_question 纠正模型自决，不再硬停。
+const D4_GATE = /付费|花钱|充值|购买|下单|删除|删掉|发布|公开|凭证|密钥|密码|权限|授权|批准|跨机|生产环境|lease|验证码|扫码|人机验证/i;
+const D4_ALWAYS =
+  /付费|花钱|充值|购买|下单|订阅|扣费|耗券|付款|支付|凭证|密钥|密码|api[_\s-]?key|验证码|扫码|人机验证|登录|权限|发布|公开|上线|电源|插座|断电|通电|\blease\b|(?:删除|删掉)[^，。；;\n]{0,16}(?:数据|稿|内容|资产|权重|模型|镜像|仓库|容器|账号|记录|旧频道|生产|线上|所有|重要)|(?:数据|稿子?|内容|资产|权重|模型|镜像|仓库|容器|账号|旧频道|生产数据)[^，。；;\n]{0,12}(?:删除|删掉)|(?:跨机|生产环境|线上环境|生产|Air|Mac\s*mini|Worker-?Pro|NAS|远端|远程)[^，。；;\n]{0,20}(?:写入|修改|改掉|部署|上线|删除|重启|切换|同步|推送|执行)|(?:部署|上线|发布|写入|修改|删除|重启|切换|同步)[^，。；;\n]{0,20}(?:跨机|生产环境|线上环境|生产|Air|Mac\s*mini|Worker-?Pro|NAS|远端|远程)/i;
+const TECH_SELF_DECIDABLE =
+  /修改|改(?:一下|动)?|调整|更新|编辑|写入|创建|新增|重构|优化|修复|重跑|试跑|clone|安装|配置|开关|参数|代码|脚本|文件|文档|测试|方案|实现|路径|设置|字段|接口|变量|依赖|分支|目录|插件|扩展|stop-?latch|置为|inactive|技术(?:变更|方案|选择|实现)|变更|部署|迁移|删除|删掉/i;
+const SOFT_D4 = /授权|批准|同意|许可|权限|删除|删掉|发布|公开|跨机|生产环境|lease/i;
+/** 纯技术/配置修改的授权/批准请求：不含真 D4 信号时允许自决。 */
+export function isTechnicalDecisionAsk(sentence: string): boolean {
+  const s = String(sentence ?? "");
+  if (!s || D4_ALWAYS.test(s)) return false;
+  if (!SOFT_D4.test(s) || !TECH_SELF_DECIDABLE.test(s)) return false;
+  return true;
+}
+/** 交回句是否真 D4（命中即硬停）。 */
+export function isD4Sentence(sentence: string): boolean {
+  const s = String(sentence ?? "");
+  if (!s) return false;
+  if (D4_ALWAYS.test(s)) return true;
+  if (!D4_GATE.test(s)) return false;
+  return !isTechnicalDecisionAsk(s);
+}
 /** 2026-12-19：取最后一行协议行（BLOCKED / NEED_DECISION），供 D4 gate 判定用。 */
 export function lastProtocolLine(text: string): string {
   const m = String(text ?? "").match(/^\s*(?:[▸•\-*]\s*)?(?:BLOCKED|NEED_DECISION)\b.*$/gm);
@@ -386,7 +413,7 @@ export function judgeEligible(reason: string, text: string, authorizationAsk: bo
   if (/^\s*(?:[▸•\-*]\s*)?NEED_DECISION\b/m.test(t)) return false;
   // DONE 收尾行里请 owner 授权/发布/付费（「DONE: 待你授权发布」）同样是 D4，不进裁判
   const tail = t.trim().split(/\n/).slice(-2).join("\n");
-  return !D4_GATE.test(lastProtocolLine(t)) && !(D4_GATE.test(tail) && /你|owner|批准|授权|确认|同意/.test(tail));
+  return !isD4Sentence(lastProtocolLine(t)) && !(isD4Sentence(tail) && /你|owner|批准|授权|确认|同意/.test(tail));
 }
 export const JUDGE_SYSTEM = "你是长任务执行的「停/续」裁判（同 Claude Code 的 Stop 钩子）。只输出一行 JSON。";
 export function buildJudgePrompt(goal: string, last: string): string {
@@ -433,7 +460,7 @@ const OWNER_INPUT = /请提供|发我|给我.*(?:账号|路径|文件|链接)|�
 // 续跑门把「已给出结论 + 只是问一句」当成收工，等 owner 手动推。
 // 补：要哪(条/个/种)、走哪条、二选一/选一个、倾向哪种，以及「要么…要么」式并列选择。
 const OWNER_QUESTION =
-  /需要你(?:确认|决定|选择|拍板)|要不要我|要我(?:去|来|帮你)|你希望|是否要|请你(?:确认|决定|选择)|你来定|你决定|选哪(?:个|一|条|种)|用哪(?:个|一)|要哪(?:个|一|条|种)|走哪(?:条|个)|二选一|选一(?:个|条|种)|倾向哪|还是[^。！？\n]{0,30}[?？]/i;
+  /需要你(?:确认|决定|选择|拍板|授权|批准|同意)|要不要我|要我(?:去|来|帮你)|你希望|是否(?:要|授权|批准|同意|允许)|请你(?:确认|决定|选择|授权|批准)|你来定|你决定|选哪(?:个|一|条|种)|用哪(?:个|一)|要哪(?:个|一|条|种)|走哪(?:条|个)|二选一|选一(?:个|条|种)|倾向哪|还是[^。！？\n]{0,30}[?？]/i;
 const QUESTION_MARK = /[?？]|吗\s*[。.!！]?\s*$/m;
 // 没有问号也算"把决定交回 owner"的口语句式（实测"需要你决定"这类收尾会让长任务每步停）。
 const SOFT_DECISION_HANDOVER = /需要你(?:确认|决定|选择|拍板|定)|你(?:来|帮我)定|请你(?:确认|决定|选择)|要不要我|选哪(?:个|一)/i;
@@ -736,7 +763,7 @@ export function decideContinuation(input: ContinuationInput): ContinuationDecisi
   if (BLOCKER.test(text)) {
     // 2026-12-19：① 本会话有后台任务在跑 → 等待挂在事件上，安静收尾（不再逼续跑空转）；
     // ② 只是在等却没登记 → 先纠正一次：用 bg_watch 登记条件；D4 真门不走这两条。
-    const d4 = /^\s*(?:[▸•\-*]\s*)?NEED_DECISION\b/m.test(text) || D4_GATE.test(lastProtocolLine(text));
+    const d4 = isD4Sentence(lastProtocolLine(text));
     if (!d4 && (input.bgRunning ?? 0) > 0) return { action: "stop", reason: "bg_wait" };
     if (!d4 && WAIT_HINT.test(text) && !input.waitRegisterNudged)
       return { action: "continue", reason: "wait_register" };
@@ -1036,24 +1063,29 @@ function handoverSentences(t: string): string[] {
           HANDOVER_TONE.test(s) ||
           // 2026-11-01 审计："四站需注册账号（D4）——你授权哪个我提交哪个"无问号无交接词，
           // 但确是 owner 选择门；补「你/帮我 + 授权/选/决定/挑」祈使交接形。
-          /(?:你|帮我)(?:来)?(?:授权|选(?:择)?|决定|挑)(?:哪个|哪一)?/i.test(s)),
+          /(?:你|帮我)(?:来)?(?:授权|选(?:择)?|决定|挑)(?:哪个|哪一)?/i.test(s) ||
+          isTechnicalDecisionAsk(s)),
     );
 }
 
 export function detectAuthorizationAsk(text: string): boolean {
   const t = String(text ?? "");
   if (!t) return false;
-  // 只有“交回给用户”的句子本身涉及 D4/具体输入才停；纯陈述（“已发布”“删除完成”）不触发。
-  return handoverSentences(t).some((s) => D4_GATE.test(s) || OWNER_INPUT.test(s));
+  // 只有“交回给用户”的句子本身涉及真 D4/具体输入才停；纯陈述（“已发布”“删除完成”）不触发。
+  return handoverSentences(t).some((s) => isD4Sentence(s) || OWNER_INPUT.test(s));
 }
 
-/** 非 D4 的 owner 问句：技术/方案/业务选择被交回 owner。 */
+/** 非 D4 的 owner 问句：技术/方案/业务选择或技术授权请求被交回 owner。 */
 export function detectOwnerQuestion(text: string): boolean {
   const t = String(text ?? "");
   if (!t) return false;
   const asks = handoverSentences(t);
-  if (!asks.length || asks.some((s) => D4_GATE.test(s) || OWNER_INPUT.test(s))) return false;
-  return asks.some((s) => OWNER_QUESTION.test(s)) || OWNER_QUESTION.test(t);
+  if (asks.some((s) => isD4Sentence(s) || OWNER_INPUT.test(s))) return false;
+  // NEED_DECISION 写给非 D4 内容 = 技术/项目决策被误标成 owner 门，要求模型自决。
+  const proto = lastProtocolLine(t);
+  if (/^\s*(?:[▸•\-*]\s*)?NEED_DECISION\b/.test(proto)) return !isD4Sentence(proto);
+  if (!asks.length) return false;
+  return asks.some((s) => OWNER_QUESTION.test(s) || isTechnicalDecisionAsk(s)) || OWNER_QUESTION.test(t);
 }
 
 function textOf(message: any): string {
@@ -1357,7 +1389,8 @@ export function nudge(
       "- 先判断是「工具没跑完」还是「工具跑完了但回传被截断」：前者换更小的命令/加超时/改成分段跑，后者用 `rg -c`/`tail`/落盘再读回取结论。",
       "- 同一条命令连续被中断两次就换路径（缩小范围、写 /tmp 再读），不要原样重放。"],
     owner_question: [head("不要把技术/方案/业务选择交回 owner。"),
-      "- 按默认最优方案直接做；业务策略按证据落决策文件；只有缺 owner 才能给的输入（账号/路径/文件）才允许只问这一件。"],
+      "- 按默认最优方案直接做；业务策略按证据落决策文件；只有缺 owner 才能给的输入（账号/路径/文件）才允许只问这一件。",
+      "- 修改代码/配置/脚本/文件/开关、批准技术变更、选择实现方案等一律自决并落 `docs/decisions/`，不要写 NEED_DECISION 或等授权；只有真 D4（付费/耗券、不可逆删除、公开发布、凭证登录、权限扩大、跨机或生产写入、电源实体）才写 `NEED_DECISION: <唯一动作>`。"],
     verify_first: [head("先验收再收口：本轮改过文件但还没有成功的验收命令。"),
       "- 跑一条验收（测试/--check/tsc/curl/产物回读），命令与结果写进 `DONE:`；git status/diff 不算验收，纯文档/只读要说明依据。"],
   };

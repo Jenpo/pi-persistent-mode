@@ -8,6 +8,15 @@
   will wake the session.
 - Add `docs/AUDIT-2026-12.md` with aggregated production replay findings from
   real Pi long-task sessions.
+- Refine D4 classification for technical/project autonomy: authorization or
+  approval asks about code, config, scripts, files, switches, tests, local
+  deployment, or implementation choices are treated as self-decidable owner
+  questions (nudged once to decide and record a decision) instead of hard
+  `authorization_ask` stops. Genuine D4 boundaries (payment, irreversible
+  deletion of important content/assets, public release/launch, credentials or
+  login/captcha, permission expansion, cross-machine or production writes,
+  physical power actions) remain hard stops. Technical `NEED_DECISION:` lines
+  also route to the self-decide nudge.
 
 ## 1.0.0 - 2026-12-21
 

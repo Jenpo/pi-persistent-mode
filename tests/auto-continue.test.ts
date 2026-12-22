@@ -16,6 +16,7 @@ import install, {
   detectOwnerQuestion,
   detectPacingStop,
   detectAuthorizationAsk,
+  isD4Sentence,
   projectOf,
   STALE_TODO_TOOLS_PER_PROJECT,
   pendingTodosOf,
@@ -1210,6 +1211,54 @@ assert.equal(detectAuthorizationAsk("磁盘占用已查完"), false);
   assert.equal(detectOwnerQuestion("报告已写完。要不要我把旧频道的 4 支稿子删除？"), false);
   assert.equal(detectAuthorizationAsk("改动已提交。\n这一步要发布吗"), true);
 }
+// 2026-12-22 残余限制优化：技术/配置/脚本修改的「授权/批准」是技术自决，不是 D4 硬停
+for (const techAsk of [
+  "需要你授权修改配置吗？",
+  "是否授权修改脚本和开关？",
+  "请你批准修改代码文件？",
+  "是否授权 clone 并试跑？",
+  "授权把 stop-latch 置为 inactive",
+  "批准技术变更并选择实现方案？",
+  "NEED_DECISION: 是否授权修改配置？",
+  "NEED_DECISION: 授权修改脚本文件",
+]) {
+  assert.equal(detectAuthorizationAsk(techAsk), false, `技术授权请求不应硬停: ${techAsk}`);
+  assert.equal(detectOwnerQuestion(techAsk), true, `技术授权请求应纠正自决: ${techAsk}`);
+  assert.equal(
+    decideContinuation({ ...base, pendingTodos: 2, lastText: techAsk, authorizationAsk: detectAuthorizationAsk(techAsk), ownerQuestion: detectOwnerQuestion(techAsk) }).reason,
+    "owner_question",
+    `技术授权请求首轮应纠正自决: ${techAsk}`,
+  );
+  assert.equal(
+    decideContinuation({ ...base, pendingTodos: 2, lastText: techAsk, authorizationAsk: detectAuthorizationAsk(techAsk), ownerQuestion: detectOwnerQuestion(techAsk), questionNudged: true }).reason,
+    "owner_question_repeat",
+    `技术授权请求重复才停: ${techAsk}`,
+  );
+}
+// 真 D4 仍硬停（付费/不可逆删除/公开发布/凭证登录/权限/跨机或生产写入/电源）
+for (const d4 of [
+  "需要你授权购买 GPU",
+  "需要你确认是否删除旧数据",
+  "报告已写完。要不要我把旧频道的 4 支稿子删除？",
+  "这一步要发布吗？等你确认",
+  "是否公开发布模型？",
+  "这一步要扫码登录吗？",
+  "是否授权扩大权限？",
+  "授权修改 Air 配置？",
+  "是否授权把配置跨机同步？",
+  "需要你确认是否修改生产环境配置？",
+  "是否授权操作真实插座电源？",
+  "NEED_DECISION: 是否付费订阅该数据源？",
+]) {
+  assert.equal(detectAuthorizationAsk(d4), true, `真 D4 必须硬停: ${d4}`);
+  assert.equal(detectOwnerQuestion(d4), false, `真 D4 不应降级为自决: ${d4}`);
+  assert.equal(isD4Sentence(d4), true, `isD4Sentence 真 D4: ${d4}`);
+}
+// 非 D4 的 BLOCKED 仍走原 blocker 分支；真 D4 的 BLOCKED 仍被门挡住
+assert.equal(
+  decideContinuation({ ...base, pendingTodos: 2, lastText: "BLOCKED: 需要你确认是否删除旧数据", blockerNudged: true }).reason,
+  "blocker",
+);
 // 2026-11-21 契约：D4 交接先续一次（不受阻部分可做），第二次才停
 assert.equal(
   decideContinuation({ ...base, authorizationAsk: true, longRunRequested: true, segmentTools: 5, lastText: "是否要发布？" }).reason,
