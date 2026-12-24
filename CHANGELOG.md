@@ -58,6 +58,13 @@
   - Broaden `VERIFY_COMMAND` for read-only verification: `tar -t*`,
     `gzip -t`, `diff`, `cmp`, `wc`, `stat`, `file`, `launchctl list`,
     `pgrep`, `unzip -l`.
+  - Hot reload in long tasks: when a tested release is waiting to reload
+    (`state/hot-reload/<sid>.json` mark), the continuation gate now yields once
+    so the run reaches idle and the reload command can execute; the mark is
+    updated with `resume: true` so the task resumes automatically after reload.
+    Previously long-running turns kept the session busy and old code stayed
+    loaded indefinitely. Failed reloads clear the stale mark and retry on the
+    next `agent_end`.
 
 ## 1.0.0 - 2026-12-21
 

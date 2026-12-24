@@ -174,6 +174,34 @@ export function hasHandoffForSession(sessionId: string, dir = handoffDir()): boo
   } catch { return false; }
 }
 
+/** 2026-12-24：hot-reload 已发出重载请求的标记文件（存在 = 等待 run 空闲以重载）。 */
+export function hotReloadPendingMark(sessionId: string, dir?: string): string | null {
+  try {
+    const safe = String(sessionId || "").replace(/[^\w.-]/g, "_");
+    if (!safe) return null;
+    const base = dir ?? process.env.PI_HOT_RELOAD_DIR ?? join(process.env.PI_AGENT_DIR || join(homedir(), ".pi/agent"), "state/hot-reload");
+    const p = join(base, `${safe}.json`);
+    if (!existsSync(p)) return null;
+    JSON.parse(readFileSync(p, "utf8"));
+    return p;
+  } catch { return null; }
+}
+
+/** 2026-12-24：给待重载标记补 resume=true——续跑门为热更新让路后，重载完自动接回原任务。 */
+export function markHotReloadResume(sessionId: string, dir?: string): boolean {
+  const p = hotReloadPendingMark(sessionId, dir);
+  if (!p) return false;
+  try {
+    const mark = JSON.parse(readFileSync(p, "utf8"));
+    mark.resume = true;
+    mark.resume_at = new Date().toISOString();
+    const tmp = `${p}.tmp-${process.pid}`;
+    writeFileSync(tmp, JSON.stringify(mark), "utf8");
+    renameSync(tmp, p);
+    return true;
+  } catch { return false; }
+}
+
 interface RotRec {
   compactions: number;
   first_seen: number;
@@ -2484,6 +2512,17 @@ export default function autoContinue(pi: ExtensionAPI) {
     // 必然为 false；canContinue 由 Pi 在提交我们追加的 custom_message 之后再校验。
 
     const text = textOf(assistant);
+    // 2026-12-24：新发布等待热加载时，续跑门主动让路（不再续跑），让本轮真正进入 idle，
+    // hot-reload 命令才能 reload；标记补 resume=true，重载后自动接回任务。
+    // 否则长任务每轮都被续跑占住，hot-reload 的 waitForIdle 永远等不到，旧代码一直跑。
+    {
+      const rsid = sessionIdFromCtx(ctx);
+      if (rsid && hotReloadPendingMark(rsid)) {
+        const armed = markHotReloadResume(rsid);
+        receipt({ event: "hot_reload_yield", reason: "hot_reload_pending", sid: rsid, armed, used });
+        return;
+      }
+    }
     if (PSEUDO_TOOLCALL.test(text)) {
       lastSettle = { action: "stop", reason: "pseudo_toolcall_guard", at: Date.now() };
       receipt({

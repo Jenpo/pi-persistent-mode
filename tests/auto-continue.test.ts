@@ -47,6 +47,8 @@ import install, {
   renderHandoff,
   writeHandoffAtomic,
   hasHandoffForSession,
+  hotReloadPendingMark,
+  markHotReloadResume,
   sessionIdFromCtx,
   RUNNING_HINT,
   RUNNING_NEGATED,
@@ -1734,4 +1736,19 @@ import {
     assert.equal(hasHandoffForSession("sid-other", td), false, "别会话交接不串用");
   } finally { rmSync(td, { recursive: true, force: true }); }
   console.log("PASS: 交接文件存在 = 已轮转（磁盘标记不依赖 40 条易淘汰轮转记录）");
+}
+
+{
+  const td = mkdtempSync(join(tmpdir(), "pi-hot-reload-mark-"));
+  try {
+    assert.equal(hotReloadPendingMark("sid-a", td), null, "无标记不拦");
+    writeFileSync(join(td, "sid-a.json"), JSON.stringify({ at: "x", from: "a", to: "b", resume: false }));
+    assert.ok(hotReloadPendingMark("sid-a", td), "有效标记应识别");
+    assert.equal(markHotReloadResume("sid-a", td), true, "补写 resume 应成功");
+    assert.equal(JSON.parse(readFileSync(join(td, "sid-a.json"), "utf8")).resume, true, "resume 应置 true");
+    writeFileSync(join(td, "bad.json"), "not json");
+    assert.equal(hotReloadPendingMark("bad", td), null, "坏标记不拦");
+    assert.equal(markHotReloadResume("missing", td), false, "无标记补写返回 false");
+  } finally { rmSync(td, { recursive: true, force: true }); }
+  console.log("PASS: 热更新标记识别与 resume 补写（坏标记不拦）");
 }
