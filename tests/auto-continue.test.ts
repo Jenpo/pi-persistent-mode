@@ -5,7 +5,7 @@ process.env.PI_AUTO_CONTINUE_STATE_DIR = `/tmp/pi-auto-continue-iso-${process.pi
 process.env.PI_AUTO_CONTINUE = "auto";
 
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import install, {
@@ -46,6 +46,7 @@ import install, {
   lastPendingTodoItems,
   renderHandoff,
   writeHandoffAtomic,
+  hasHandoffForSession,
   sessionIdFromCtx,
   RUNNING_HINT,
   RUNNING_NEGATED,
@@ -1720,4 +1721,17 @@ import {
     assert.ok(VERIFY_COMMAND.test(c), c);
   }
   console.log("PASS: VERIFY_COMMAND 覆盖只读验收（tar -t/gzip -t/diff/cmp/wc/stat/launchctl/pgrep/unzip -l）");
+}
+
+{
+  const td = mkdtempSync(join(tmpdir(), "pi-handoff-guard-"));
+  try {
+    assert.equal(hasHandoffForSession("sid-not-yet", td), false, "无交接文件不算已轮转");
+    writeFileSync(join(td, "sid-done.md"), "handoff");
+    assert.equal(hasHandoffForSession("sid-done", td), true, "有交接文件即已轮转");
+    writeFileSync(join(td, "sid_a_b.md"), "handoff");
+    assert.equal(hasHandoffForSession("sid/a?b", td), true, "路径字符清洗后仍能识别");
+    assert.equal(hasHandoffForSession("sid-other", td), false, "别会话交接不串用");
+  } finally { rmSync(td, { recursive: true, force: true }); }
+  console.log("PASS: 交接文件存在 = 已轮转（磁盘标记不依赖 40 条易淘汰轮转记录）");
 }

@@ -30,7 +30,7 @@
  */
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { createHash } from "node:crypto";
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { runningForSession } from "./background-tasks.ts";
@@ -164,6 +164,14 @@ export function sessionIdFromCtx(ctx: any, event?: any): string {
 
 function handoffDir(): string {
   return join(homedir(), ".pi/agent/handoff");
+}
+
+/** 2026-12-24：磁盘上已有本会话交接文件 = 已经轮转过（不依赖易被轮换/淘汰的内存状态）。 */
+export function hasHandoffForSession(sessionId: string, dir = handoffDir()): boolean {
+  try {
+    const safe = String(sessionId || "unknown").replace(/[^a-zA-Z0-9._-]/g, "_");
+    return existsSync(join(dir, `${safe}.md`));
+  } catch { return false; }
 }
 
 interface RotRec {
@@ -2645,7 +2653,10 @@ export default function autoContinue(pi: ExtensionAPI) {
         const first = Number(rec?.first_seen || Date.now());
         const ageMs = Math.max(0, Date.now() - first);
         const compactions = Number(rec?.compactions || 0);
-        if (shouldRotateSession({ compactions, ageMs, dirty, verified, pendingSubagents: pendingSubagents.size, alreadyRotated: Boolean(rec?.rotated_at), longRun: longRunRequested, pendingTodos })) {
+        // 2026-12-24：已落过交接文件就永不再轮转——会话轮转状态只保留最近 40 条，
+        // 活跃老会话会被新会话挤出导致记录丢失、再次每步 stop(rotate_session)（实测 session-rotation 里 5 个活跃会话记录全丢）。
+        const alreadyHandedOff = Boolean(rec?.rotated_at) || hasHandoffForSession(sid);
+        if (shouldRotateSession({ compactions, ageMs, dirty, verified, pendingSubagents: pendingSubagents.size, alreadyRotated: alreadyHandedOff, longRun: longRunRequested, pendingTodos })) {
           const md = renderHandoff({
             sessionId: sid,
             goal: userGoal,

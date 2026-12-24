@@ -40,7 +40,11 @@
   - Rotation guards: skip rotation when already rotated, when a long run is
     active, when todos remain pending, when subagents are pending, or when
     unverified edits exist; persist `rotated_at` so one session stops at most
-    once. Prevents repeated `rotate_session` interruptions mid-long-run.
+    once. Also treat an existing handoff file on disk
+    (`~/.pi/agent/handoff/<sessionId>.md`) as permanent proof of rotation:
+    rotation state keeps only the latest 40 records, so active old sessions
+    were evicted and kept stopping with `rotate_session` every step. Prevents
+    repeated `rotate_session` interruptions mid-long-run.
   - `same_reason_loop` fuse now exempts bounded long-run reasons
     (`long_run`, `done_long_run`, `run_until`, `run_until_next`).
   - Waiting/status-only `DONE` explanations (`验收依据沿用`, `挂机状态`,
