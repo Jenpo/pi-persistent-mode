@@ -65,6 +65,26 @@
     Previously long-running turns kept the session busy and old code stayed
     loaded indefinitely. Failed reloads clear the stale mark and retry on the
     next `agent_end`.
+  - Strict closing-marker parsing: `closingMarkerText` strips fenced code
+    blocks and quote lines and keeps only the last 12 visible non-empty lines
+    for `DONE`/`BLOCKER`/`NEED_DECISION`/`RUN_EXHAUSTED` checks, so example
+    markers inside code blocks, quotes, or buried mid-message text no longer
+    control continuation decisions.
+  - Optional external completion verification: set
+    `PI_COMPLETION_VERIFY_CMD` or write `state/completion-verify/<sid>.cmd`.
+    When configured, a `DONE` is trusted only after the command exits `0`;
+    failure sends one corrective continuation with the command and output,
+    then stops as `done_completion_verify_failed`.
+  - Timebox deadline wrap-up: when a deadline expires without a closing
+    marker, emit one `run_until_wrapup` turn; afterward stop as
+    `run_until_deadline` regardless of pending todos. Expired deadlines are
+    cleared on a new owner message.
+  - Rate-limit/quota waiting: `429`/quota/`rate_limit` errors route to
+    `error_rate_limit_wait`, parsing `Retry-After` or human durations
+    (`try again in 2m 30s`) with exponential backoff and a bounded wait count
+    (`RATE_LIMIT_WAIT_MAX`, default 3), then stop as
+    `outcome:error_rate_limit_exhausted`. Non-retryable 400 errors still stop
+    immediately as `outcome:error_fatal`.
 
 ## 1.0.0 - 2026-12-21
 

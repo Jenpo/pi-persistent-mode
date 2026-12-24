@@ -5,7 +5,7 @@ process.env.PI_AUTO_CONTINUE_STATE_DIR = `/tmp/pi-auto-continue-iso-${process.pi
 process.env.PI_AUTO_CONTINUE = "auto";
 
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import install, {
@@ -1751,4 +1751,131 @@ import {
     assert.equal(markHotReloadResume("missing", td), false, "无标记补写返回 false");
   } finally { rmSync(td, { recursive: true, force: true }); }
   console.log("PASS: 热更新标记识别与 resume 补写（坏标记不拦）");
+}
+
+// 2026-12-24 research follow-ups: strict closing markers, external completion verify,
+// deadline wrap-up turn, and rate-limit/quota waiting.
+{
+  const { closingMarkerText, lastProtocolLine } = await import("../extensions/auto-continue.ts");
+  assert.equal(closingMarkerText("说明\n```md\nDONE: fake inside fence\n```\n继续工作"), "说明\n继续工作");
+  assert.equal(closingMarkerText("说明\n```\nBLOCKED: fake\n```\n还在做"), "说明\n还在做");
+  assert.equal(closingMarkerText("> BLOCKED: quoted example\n> DONE: quoted\n正在继续"), "正在继续");
+  assert.equal(lastProtocolLine("> BLOCKED: 引用里的示例\n正在继续"), "");
+  assert.equal(closingMarkerText("DONE: 真的收尾\n"), "DONE: 真的收尾");
+  assert.notEqual(
+    decideContinuation({ ...base, pendingTodos: 0, lastText: "```md\nDONE: 示例\n```\n还有一步没做" }).reason,
+    "done",
+  );
+  assert.notEqual(
+    decideContinuation({ ...base, pendingTodos: 0, lastText: "> DONE: 旧引用\n现在还在继续" }).reason,
+    "done",
+  );
+  assert.notEqual(
+    decideContinuation({ ...base, pendingTodos: 0, lastText: "> BLOCKED: 引用\n正在继续" }).reason,
+    "blocker_nudge",
+  );
+  const buried = "DONE: 早期草稿\n" + Array.from({ length: 20 }, (_, i) => `第 ${i + 1} 行工作记录`).join("\n");
+  assert.notEqual(decideContinuation({ ...base, pendingTodos: 0, lastText: buried }).reason, "done");
+  assert.equal(
+    decideContinuation({ ...base, pendingTodos: 0, lastText: "工作记录若干行\nDONE: 全部完成。" }).reason,
+    "done",
+  );
+  console.log("PASS: 收尾标记只认可见正文最后几行（代码块/引用/埋在中段不算）");
+}
+
+{
+  const { completionVerifyCommand, runCompletionVerify } = await import("../extensions/auto-continue.ts");
+  const td = mkdtempSync(join(tmpdir(), "pi-completion-verify-"));
+  try {
+    const vdir = join(td, "completion-verify");
+    mkdirSync(vdir, { recursive: true });
+    writeFileSync(join(vdir, "sid-a.cmd"), "true\n");
+    const env: any = { PI_COMPLETION_VERIFY_CMD: "", PI_AUTO_CONTINUE_STATE_DIR: td };
+    assert.equal(completionVerifyCommand("sid-a", env), "true");
+    assert.equal(completionVerifyCommand("sid-missing", env), "");
+    assert.equal(completionVerifyCommand("sid-a", { ...env, PI_COMPLETION_VERIFY_CMD: "echo override" }), "echo override");
+    assert.deepEqual(
+      (({ ok, code }) => ({ ok, code }))(runCompletionVerify("true", td)),
+      { ok: true, code: 0 },
+    );
+    const bad = runCompletionVerify("echo detail >&2; exit 3", td);
+    assert.equal(bad.ok, false);
+    assert.equal(bad.code, 3);
+    assert.match(bad.output, /detail/);
+    const slow = runCompletionVerify("sleep 2", td, 120);
+    assert.equal(slow.ok, false);
+    assert.equal(slow.code, null);
+
+    const cvBase = { ...base, pendingTodos: 0, dirty: true, verified: true, lastText: "DONE: 全部完成。" };
+    assert.equal(
+      decideContinuation({ ...cvBase, completionVerifyConfigured: true, completionVerifyOk: false }).reason,
+      "completion_verify_failed",
+    );
+    assert.equal(
+      decideContinuation({ ...cvBase, completionVerifyConfigured: true, completionVerifyOk: false, completionVerifyNudged: true }).reason,
+      "done_completion_verify_failed",
+    );
+    assert.equal(
+      decideContinuation({ ...cvBase, completionVerifyConfigured: true, completionVerifyOk: true }).reason,
+      "done",
+    );
+    assert.equal(decideContinuation({ ...cvBase }).reason, "done");
+    assert.match(
+      nudge(1, 24, "completion_verify_failed", {
+        includeProtocol: false,
+        completionVerifyCommand: "npm test",
+        completionVerifyOutput: "1 failing test",
+      }),
+      /npm test[\s\S]*1 failing test/,
+    );
+  } finally { rmSync(td, { recursive: true, force: true }); }
+  console.log("PASS: 可选外部完成校验命令（只有 exit 0 才信任 DONE；失败带输出纠正一次后收口）");
+}
+
+{
+  const T = Date.now();
+  const dl = { ...base, pendingTodos: 0, runUntilMs: T - 1, nowMs: T, lastText: "阶段汇报：已完成 A 单元，剩余 B 未开始。" };
+  assert.equal(decideContinuation(dl).reason, "run_until_wrapup");
+  assert.equal(decideContinuation({ ...dl, runUntilWrapupNudged: true }).reason, "run_until_deadline");
+  assert.equal(decideContinuation({ ...dl, runUntilWrapupNudged: true, pendingTodos: 3 }).reason, "run_until_deadline");
+  assert.equal(decideContinuation({ ...dl, lastText: "DONE: 全部完成。" }).reason, "done");
+  assert.equal(decideContinuation({ ...dl, lastText: "BLOCKED: 等外部条件" }).reason, "blocker_nudge");
+  assert.notEqual(
+    decideContinuation({ ...dl, runUntilMs: T + 600000, segmentTools: 2, lastText: "阶段汇报。" }).reason,
+    "run_until_wrapup",
+  );
+  assert.equal(
+    decideContinuation({ ...dl, lastText: "DONE: 全部完成。", completionVerifyConfigured: true, completionVerifyOk: false }).reason,
+    "completion_verify_failed",
+  );
+  console.log("PASS: 时间盒到点先给一次收口轮，之后无论 todo 都停 run_until_deadline（已有 DONE 不多跑）");
+}
+
+{
+  const { RATE_LIMIT_ERROR, RATE_LIMIT_WAIT_MAX, rateLimitWaitMs } = await import("../extensions/auto-continue.ts");
+  assert.ok(RATE_LIMIT_ERROR.test("429 Too Many Requests"));
+  assert.ok(RATE_LIMIT_ERROR.test("You exceeded your current quota"));
+  assert.ok(RATE_LIMIT_ERROR.test("rate_limit_exceeded"));
+  assert.ok(!RATE_LIMIT_ERROR.test("Connection error"));
+  const rl = "429 Too Many Requests: rate limit exceeded, retry after 30s";
+  assert.equal(
+    decideContinuation({ ...base, outcome: "error", errorMessage: rl, errorNudges: 3 }).reason,
+    "error_rate_limit_wait",
+  );
+  assert.equal(
+    decideContinuation({ ...base, outcome: "error", errorMessage: rl, rateLimitWaits: RATE_LIMIT_WAIT_MAX }).reason,
+    "outcome:error_rate_limit_exhausted",
+  );
+  assert.equal(
+    decideContinuation({ ...base, outcome: "error", errorMessage: "400 invalid_request_error: rate limit field invalid" }).reason,
+    "outcome:error_fatal",
+  );
+  assert.equal(rateLimitWaitMs("retry after 30s", 1, { baseMs: 1000, maxMs: 600000 }), 30000);
+  assert.equal(rateLimitWaitMs("try again in 2m 30s", 1, { baseMs: 1000, maxMs: 600000 }), 150000);
+  assert.equal(rateLimitWaitMs("no hint", 1, { baseMs: 15000, maxMs: 300000 }), 15000);
+  assert.equal(rateLimitWaitMs("no hint", 2, { baseMs: 15000, maxMs: 300000 }), 30000);
+  assert.equal(rateLimitWaitMs("no hint", 10, { baseMs: 15000, maxMs: 300000 }), 300000);
+  assert.equal(rateLimitWaitMs("retry after 9999s", 1, { baseMs: 1000, maxMs: 300000 }), 300000);
+  assert.match(nudge(1, 24, "error_rate_limit_wait", { includeProtocol: false, rateLimitError: rl }), /429/);
+  console.log("PASS: 限流/配额错误单独分类——解析 Retry-After/退避有界等待重试，400 fatal 仍优先");
 }

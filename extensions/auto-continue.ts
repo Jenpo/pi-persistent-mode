@@ -29,6 +29,7 @@
  * 关闭方式：`/autocontinue off`，或环境变量 `PI_AUTO_CONTINUE=off`。
  */
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -200,6 +201,31 @@ export function markHotReloadResume(sessionId: string, dir?: string): boolean {
     renameSync(tmp, p);
     return true;
   } catch { return false; }
+}
+
+/** 2026-12-24（Vercel ralph-loop verifyCompletion 模式）：可选的「外部完成校验」。
+ *  命令来自 PI_COMPLETION_VERIFY_CMD 或 state/completion-verify/<sid>.cmd；只有命令 exit 0 才信任 DONE。
+ *  返回空串 = 未配置（保持旧行为）。 */
+export function completionVerifyCommand(sessionId: string, env: NodeJS.ProcessEnv = process.env, stateDir?: string): string {
+  const fromEnv = String(env.PI_COMPLETION_VERIFY_CMD ?? "").trim();
+  if (fromEnv) return fromEnv;
+  try {
+    const safe = String(sessionId || "").replace(/[^\w.-]/g, "_");
+    if (!safe) return "";
+    const dir = stateDir || join(env.PI_AUTO_CONTINUE_STATE_DIR || join(env.PI_AGENT_DIR || join(homedir(), ".pi/agent"), "state"), "completion-verify");
+    return readFileSync(join(dir, `${safe}.cmd`), "utf8").trim();
+  } catch { return ""; }
+}
+
+export function runCompletionVerify(
+  command: string,
+  cwd: string,
+  timeoutMs = envNumber("PI_COMPLETION_VERIFY_TIMEOUT_MS", 120_000, 1000, 600_000),
+): { ok: boolean; code: number | null; output: string; ms: number } {
+  const t0 = Date.now();
+  const res = spawnSync(String(command), { shell: true, cwd, timeout: timeoutMs, maxBuffer: 1024 * 1024, encoding: "utf8" });
+  const out = `${res.stdout ?? ""}${res.stderr ?? ""}${res.error ? `\n${res.error.message}` : ""}`.trim();
+  return { ok: !res.error && res.status === 0, code: typeof res.status === "number" ? res.status : null, output: out.slice(-2000), ms: Date.now() - t0 };
 }
 
 interface RotRec {
@@ -380,6 +406,8 @@ const BLOCKER = new RegExp(
 
 // 自述完成：只有 todo 也全部完成时才允许收口，避免"声称完成但 todo 还挂着"。
 const DONE = /\bDONE\b|mission\s+(?:complete|done)|全部完成|已经完成所有|所有(?:任务|项)(?:均)?已完成|全部收口|无未完成项|收口完成|已完成[，,：:、]|任务全链闭环|任务闭环|无遗留(?=[。．]|$)|已固化|已写入长期记忆/i;  // 2026-11-01 补真实收尾变体：✓句式收尾（已写入长期记忆/任务闭环/无遗留/已固化）实测 3 连漏检致 checkpoint 空转续跑
+/** 时间盒/候选穷尽标记：命中即停（不当作普通 DONE）。 */
+export const RUN_EXHAUSTED = /候选已穷尽|RUN_EXHAUSTED/;
 
 // D4 owner 门：命中即停；这些词出现在问句里也不允许自动续跑。
 // 2026-11-01 审计：验证码/扫码是真人动作门（qiita reCAPTCHA 实例），与凭证同级，不可自动代答。
@@ -412,8 +440,30 @@ export function isD4Sentence(sentence: string): boolean {
   return !isTechnicalDecisionAsk(s);
 }
 /** 2026-12-19：取最后一行协议行（BLOCKED / NEED_DECISION），供 D4 gate 判定用。 */
+// 2026-12-24（对齐成熟 Stop-hook 实现）：协议收尾标记只认「可见正文的最后几行」——
+// 去掉 ``` / ~~~ fenced code 块与 > 引用块，只看最后 CLOSING_TAIL_LINES 个非空行。
+// 防止正文/cmd 输出/引用日志里出现 DONE/BLOCKED 被误当成收尾控制信号。
+const CLOSING_TAIL_LINES = 12;
+export function closingMarkerText(text: string): string {
+  const lines = String(text ?? "").replace(/\r\n?/g, "\n").split("\n");
+  const visible: string[] = [];
+  let fence: string | null = null;
+  for (const line of lines) {
+    const m = line.match(/^\s*(`{3,}|~{3,})/);
+    if (m) {
+      if (!fence) { fence = m[1][0]; continue; }
+      if (m[1][0] === fence) { fence = null; continue; }
+    }
+    if (fence) continue;
+    if (/^\s*>/.test(line)) continue;
+    visible.push(line);
+  }
+  const nonEmpty = visible.map((l) => l.trim()).filter(Boolean);
+  return nonEmpty.slice(-CLOSING_TAIL_LINES).join("\n");
+}
+
 export function lastProtocolLine(text: string): string {
-  const m = String(text ?? "").match(/^\s*(?:[▸•\-*]\s*)?(?:BLOCKED|NEED_DECISION)\b.*$/gm);
+  const m = closingMarkerText(text).match(/^\s*(?:[▸•\-*]\s*)?(?:BLOCKED|NEED_DECISION)\b.*$/gm);
   return m ? m[m.length - 1] : "";
 }
 /** 2026-12-20：DONE 正文写着外部进程仍在跑（driver pid/下载 83%/训练中）却未登记后台任务就收口。
@@ -669,6 +719,16 @@ export type ContinuationInput = {
   doneWithPendingNudged?: boolean;
   /** 连续「续跑但 todo 未完成数没降」次数（wave_none 熔断）。 */
   waveNoneStreak?: number;
+  /** 2026-12-24：限流/配额错误已等待重试次数（上限 RATE_LIMIT_WAIT_MAX）。 */
+  rateLimitWaits?: number;
+  /** 2026-12-24：可选外部完成校验（配置了命令时只有 exit 0 才信任 DONE）。 */
+  completionVerifyConfigured?: boolean;
+  completionVerifyOk?: boolean;
+  completionVerifyNudged?: boolean;
+  /** 2026-12-24：时间盒截止（ms）/当前时刻/到点收口轮是否已给过。 */
+  runUntilMs?: number;
+  nowMs?: number;
+  runUntilWrapupNudged?: boolean;
   /** 还没回收的子代理数量（含失败/超时的）。 */
   pendingSubagents?: number;
   subagentNudged?: boolean;
@@ -739,6 +799,33 @@ export const WAVE_NONE_FUSE = 2;
 export const NON_RETRYABLE_PROVIDER_ERROR =
   /invalid_request_error|maximum of \d+ images|context[_ ]length[_ ]exceeded|prompt is too long|input is too long|max_tokens[^\n]{0,30}exceed|request too large|too many images|image[^\n]{0,30}(?:exceed|too large|too many)|\b400\s+Bad Request\b/i;
 export const TRANSPORT_ERROR = /Connection error|terminated|Stream ended without finish_reason|This operation was aborted|ECONNRESET|ECONNREFUSED|socket hang up|fetch failed|other side closed|502|503|504/i;
+/** 2026-12-24：限流/配额类错误——与 400 fatal、普通传输错误分开：按 Retry-After/退避有界等待后重试。 */
+export const RATE_LIMIT_ERROR =
+  /rate[\s_-]*limit|too many requests|\b429\b|quota|usage limit|insufficient_quota|resource_exhausted|throttl|requests? per minute|tokens? per minute/i;
+export const RATE_LIMIT_WAIT_MAX = envNumber("PI_RATE_LIMIT_WAIT_MAX", 3, 1, 10);
+/** 从错误文本解析 Retry-After/「try again in 2m 30s」；没有就指数退避（15s → 30s → 60s），封顶 maxMs。 */
+export function rateLimitWaitMs(
+  errorMessage: string,
+  attempt: number,
+  opts: { baseMs?: number; maxMs?: number } = {},
+): number {
+  const maxMs = opts.maxMs ?? envNumber("PI_RATE_LIMIT_WAIT_MAX_MS", 300_000, 0, 3_600_000);
+  const baseMs = opts.baseMs ?? envNumber("PI_RATE_LIMIT_WAIT_MIN_MS", 15_000, 0, 3_600_000);
+  const text = String(errorMessage ?? "");
+  const unit = (n: number, u: string): number =>
+    /^ms|milli/i.test(u) ? n : /^(s|sec)/i.test(u) ? n * 1000 : /^(m|min)/i.test(u) ? n * 60_000 : n * 3_600_000;
+  let parsed = 0;
+  const retryAfter = text.match(/retry[-_ ]?after\s*[:=]?\s*(\d+(?:\.\d+)?)\s*(ms|milliseconds?|s|sec|seconds?|m|min|minutes?|h|hours?)?/i);
+  const human = text.match(/(?:retry|try again|wait|reset|available)[^\n]{0,40}?(?:in|after)\s+((?:\d+(?:\.\d+)?\s*(?:h|hr|hour|hours|m|min|mins|minute|minutes|s|sec|secs|second|seconds)\s*){1,4})/i);
+  if (retryAfter) parsed = unit(Number(retryAfter[1]), retryAfter[2] || "s");
+  else if (human) {
+    const re = /(\d+(?:\.\d+)?)\s*(h|hr|hour|hours|m|min|mins|minute|minutes|s|sec|secs|second|seconds)/gi;
+    let mm: RegExpExecArray | null;
+    while ((mm = re.exec(human[1]))) parsed += unit(Number(mm[1]), mm[2]);
+  }
+  if (!(parsed > 0)) parsed = baseMs * Math.pow(2, Math.max(0, attempt - 1));
+  return Math.max(0, Math.min(maxMs, Math.round(parsed)));
+}
 /** 2026-12-06：压缩后等 run 空闲再补判续跑的上限/步长。 */
 export const POST_COMPACT_WAIT_MS = Number(process.env.PI_POST_COMPACT_WAIT_MS ?? 20_000);
 export const POST_COMPACT_STEP_MS = Number(process.env.PI_POST_COMPACT_STEP_MS ?? 1_000);
@@ -797,6 +884,12 @@ export function decideContinuation(input: ContinuationInput): ContinuationDecisi
   if (input.outcome === "error") {
     if (NON_RETRYABLE_PROVIDER_ERROR.test(String(input.errorMessage ?? "")))
       return { action: "stop", reason: "outcome:error_fatal" };
+    // 2026-12-24：限流/配额错误与普通传输错误分开——按 Retry-After/退避有界等待后重试，不立刻当失败停。
+    if (RATE_LIMIT_ERROR.test(String(input.errorMessage ?? ""))) {
+      const waits = input.rateLimitWaits ?? 0;
+      if (waits < RATE_LIMIT_WAIT_MAX) return { action: "continue", reason: "error_rate_limit_wait" };
+      return { action: "stop", reason: "outcome:error_rate_limit_exhausted" };
+    }
     const retries = input.errorNudges ?? (input.errorNudged ? 1 : 0);
     if (retries < ERROR_RETRY_MAX) {
       return { action: "continue", reason: retries === 0 ? "error_retry" : "error_retry_2" };
@@ -807,6 +900,29 @@ export function decideContinuation(input: ContinuationInput): ContinuationDecisi
   if (input.outcome !== "completed") return { action: "stop", reason: `outcome:${input.outcome}` };
 
   const text = input.lastText ?? "";
+  const tail = closingMarkerText(text);
+  // 2026-12-19 MVP-1 证据型 DONE（Mac 四维 diff P0-2）：模型可以写「无需验收」解释让失败的验收蒙混过关；
+  // 以工具证据为准——同代次最后一次验收失败时，DONE/完成声明先打回重验一次，第二次停为 done_verify_failed。
+  if (input.verifyFailed && (DONE.test(tail) || COMPLETION_CLAIM.test(text))) {
+    if (!input.verifyNudged) return { action: "continue", reason: "verify_first" };
+    return { action: "stop", reason: "done_verify_failed" };
+  }
+  // 2026-12-24：可选外部完成校验（Vercel verifyCompletion 模式）——配置了命令时只有 exit 0 才信任 DONE。
+  // 失败先打回修一次（带命令/输出），第二次仍失败停在 done_completion_verify_failed。
+  if (DONE.test(tail) && input.completionVerifyConfigured && !input.completionVerifyOk) {
+    if (!input.completionVerifyNudged) return { action: "continue", reason: "completion_verify_failed" };
+    return { action: "stop", reason: "done_completion_verify_failed" };
+  }
+  // 2026-12-24（Claude autopilot deadline 模式）：时间盒到点先给一次收口轮（写清产物/未完成/协议标记），
+  // 收口轮之后不管 todo 还剩什么都停为 run_until_deadline（不再自动开新工作）。
+  // 已经写出收尾协议标记（DONE/BLOCKED/NEED_DECISION/RUN_EXHAUSTED）则视为已收口，不额外多跑一轮。
+  const deadlineHit = (input.runUntilMs ?? 0) > 0 && (input.nowMs ?? Date.now()) >= (input.runUntilMs ?? 0);
+  if (deadlineHit) {
+    const closed = BLOCKER.test(tail) || DONE.test(tail) || RUN_EXHAUSTED.test(tail);
+    if (!input.runUntilWrapupNudged && !closed) return { action: "continue", reason: "run_until_wrapup" };
+    if (input.runUntilWrapupNudged) return { action: "stop", reason: "run_until_deadline" };
+  }
+
   // 外部条件等待（设备离线/定时窗口/训练运行中等）；已结束的等待措辞先剔除。
   const waitingNow = WAIT_HINT.test(text.replace(WAIT_ENDED, ""));
 
@@ -817,7 +933,7 @@ export function decideContinuation(input: ContinuationInput): ContinuationDecisi
   }
   // 2026-11-21 实测（owner 连打三次「继续」）：BLOCKED 也立即收工，但多数 BLOCKED 只挡住一件事，
   // 其余验收项仍可做。改为先续一次（把不受阻部分做完），第二次仍 BLOCKED 才停。
-  if (BLOCKER.test(text)) {
+  if (BLOCKER.test(tail)) {
     // 2026-12-19：① 本会话有后台任务在跑 → 等待挂在事件上，安静收尾（不再逼续跑空转）；
     // ② 只是在等却没登记 → 先纠正一次：用 bg_watch 登记条件；D4 真门不走这两条。
     const d4 = isD4Sentence(lastProtocolLine(text));
@@ -832,7 +948,7 @@ export function decideContinuation(input: ContinuationInput): ContinuationDecisi
     // 命中 NEXT_ACTION 才续 → 模型写「BLOCKED: 等 X」顺带挂在 pending todo 上就停死。
     // 改为「有 pending todo 或 有下一步」即续，上限 3 次（blocker 是合法终态，不能无限续）。
     // 2026-12-19：D4 门 / REVIEW_REQUIRED 第二次即停，不因「还有 pending todo」被续跑推着越过。
-    const gate = d4 || /^\s*(?:[▸•\-*]\s*)?REVIEW_REQUIRED\b/m.test(text);
+    const gate = d4 || /^\s*(?:[▸•\-*]\s*)?REVIEW_REQUIRED\b/m.test(tail);
     if (
       !gate &&
       ((input.pendingTodos ?? 0) > 0 || NEXT_ACTION.test(text)) &&
@@ -853,7 +969,7 @@ export function decideContinuation(input: ContinuationInput): ContinuationDecisi
       (input.subagentWorkContinues ?? 0) < SUBAGENT_WORK_MAX_CONTINUES
     )
       return { action: "continue", reason: "subagent_pending_work" };
-    if (DONE.test(text)) return { action: "stop", reason: "done_with_pending_subagent" };
+    if (DONE.test(tail)) return { action: "stop", reason: "done_with_pending_subagent" };
     return { action: "stop", reason: "subagent_pending" };
   }
 
@@ -909,18 +1025,10 @@ export function decideContinuation(input: ContinuationInput): ContinuationDecisi
   if ((input.bgRunning ?? 0) > 0 && (input.pendingTodos ?? -1) <= 0)
     return { action: "stop", reason: "bg_wait" };
 
-  // 2026-12-19（四方会审 P0-2，MVP-1 证据型完成）：本轮改过文件后最后一次相关验收命令
-  // 明确失败（rc≠0），之后没有新编辑也没有新验收 → 模型自述 DONE 不能覆盖工具证据：
-  // 先要求修复或重跑验收一次；仍失败则停机并标 done_verify_failed（区别于 done，审计可辨）。
-  if (DONE.test(text) && input.verifyFailed) {
-    if (!input.verifyNudged) return { action: "continue", reason: "verify_first" };
-    return { action: "stop", reason: "done_verify_failed" };
-  }
-
   // 2026-11-01（owner 贴出 24/24 空转）：模型已写 DONE 并给出证据，只剩一条要等 11-06 定时自动执行的 todo，
   // 续跑仍按「有 pending」逼它反复验收，6 分钟里又写了 4 次 DONE。DONE + 剩余 todo：只纠正一次（结掉/写明等待
   // 条件/BLOCKED），第二次 DONE 即停。
-  if (DONE.test(text) && input.pendingTodos > 0) {
+  if (DONE.test(tail) && input.pendingTodos > 0) {
     // 改过文件还没验收：先验收，再谈对齐 todo。
     if (input.dirty && !input.verified && !input.verifyNudged && !NO_VERIFY_EXPLANATION.test(text))
       return { action: "continue", reason: "verify_first" };
@@ -930,7 +1038,7 @@ export function decideContinuation(input: ContinuationInput): ContinuationDecisi
     if (!input.doneWithPendingNudged) return { action: "continue", reason: "done_pending_todos" };
     return { action: "stop", reason: "done_with_pending_todos" };
   }
-  if (DONE.test(text) && input.pendingTodos <= 0) {
+  if (DONE.test(tail) && input.pendingTodos <= 0) {
     if (input.dirty && !input.verified) {
       if (NO_VERIFY_EXPLANATION.test(text)) return { action: "stop", reason: "done" };
       if (!input.verifyNudged) return { action: "continue", reason: "verify_first" };
@@ -1386,7 +1494,7 @@ export function decidePostCompaction(i: PostCompactionInput): { resume: boolean;
     return { resume: true, reason: "done_after_compaction" };
   if (i.settleBeforeCompaction && i.settleBeforeCompaction.action === "stop")
     return { resume: false, reason: `settle_stop:${i.settleBeforeCompaction.reason}` };
-  if (!i.lastHasTool && i.lastText && (BLOCKER.test(i.lastText) || DONE.test(i.lastText)))
+  if (!i.lastHasTool && i.lastText && (BLOCKER.test(closingMarkerText(i.lastText)) || DONE.test(closingMarkerText(i.lastText))))
     return { resume: false, reason: "closed_by_text" };
   const interrupted = i.lastHasTool || ["aborted", "error", "toolUse"].includes(i.lastStop);
   if (i.settleBeforeCompaction?.action === "continue") return { resume: true, reason: "continuation_swallowed" };
@@ -1401,7 +1509,7 @@ export function nudge(
   used: number,
   budget: number,
   reason: string,
-  extra: { goal?: string; includeGoal?: boolean; includeProtocol?: boolean; pending?: number; repeated?: boolean; staleTodo?: boolean; sameReasonRun?: number; verifyFailed?: boolean; lastVerifyCommand?: string; judgeNext?: string } = {},
+  extra: { goal?: string; includeGoal?: boolean; includeProtocol?: boolean; pending?: number; repeated?: boolean; staleTodo?: boolean; sameReasonRun?: number; verifyFailed?: boolean; lastVerifyCommand?: string; completionVerifyCommand?: string; completionVerifyOutput?: string; rateLimitError?: string; judgeNext?: string } = {},
 ): string {
   // 2026-11-01 精简（owner 贴出 24/24 那条 ~1.5k 字的续跑提示）：每条续跑都会追加进对话，旧版每次重复
   // 原任务全文 + 4 条通用规则，24 次 ≈ 3.6 万字留在上下文里。现在：首行 = 次数 + 原因指令；通用规则压成
@@ -1461,6 +1569,12 @@ export function nudge(
       "- 修改代码/配置/脚本/文件/开关、批准技术变更、选择实现方案等一律自决并落 `docs/decisions/`，不要写 NEED_DECISION 或等授权；只有真 D4（付费/耗券、不可逆删除、公开发布、凭证登录、权限扩大、跨机或生产写入、电源实体）才写 `NEED_DECISION: <唯一动作>`。"],
     verify_first: [head("先验收再收口：本轮改过文件但还没有成功的验收命令。"),
       "- 跑一条验收（测试/--check/tsc/curl/产物回读），命令与结果写进 `DONE:`；git status/diff 不算验收，纯文档/只读要说明依据。"],
+    completion_verify_failed: [head("你写了 DONE，但配置的外部完成校验命令没有通过（exit≠0 或超时）。"),
+      "- 不要宣布完成：按下面的校验输出修到命令 exit 0，再写一次 `DONE:` 并附校验命令与结果；确实被 D4 挡住就写 `NEED_DECISION:`/`BLOCKED:`。"],
+    run_until_wrapup: [head("时间盒已到点：这是最后一轮收口，不要再开新工作。"),
+      "- 收口汇报：已完成什么（附产物路径/验收命令与读数）、还剩什么、下一步是什么；按协议写 `DONE:` 或 `BLOCKED: <根因>`；需要 owner 决定写 `NEED_DECISION: <唯一动作>`。"],
+    error_rate_limit_wait: [head("上一次运行撞到限流/配额（已按退避等待一段时间）。"),
+      "- 先核对上一步产物是否已生效，再从检查点继续；不要重复已完成的写操作。若确认是账号配额硬上限/余额耗尽，写 `NEED_DECISION:`/`BLOCKED: <根因>`，不要空转。"],
   };
   const lines = specific[reason] ?? [head("继续执行原任务，不要复述计划，也不要用进度汇报结束本轮。"),
     "- 直接推进 todo 里 pending/in_progress 的条目或原任务剩余验收项；技术选择自行决定。"];
@@ -1469,6 +1583,10 @@ export function nudge(
   if (reason === "verify_first" && extra.verifyFailed) {
     lines.push(`- 工具证据：上一条验收命令失败（rc≠0）${extra.lastVerifyCommand ? `：\`${extra.lastVerifyCommand.slice(0, 120)}\`` : ""}；修好后重跑验收，通过前不得写 DONE。`);
   }
+  if (reason === "completion_verify_failed" && extra.completionVerifyCommand)
+    lines.push(`- 完成校验命令：\`${String(extra.completionVerifyCommand).slice(0, 240)}\`；输出（尾部）：\n${String(extra.completionVerifyOutput || "(无输出)").slice(-600)}`);
+  if (reason === "error_rate_limit_wait" && extra.rateLimitError)
+    lines.push(`- 错误原文（截断）：\`${String(extra.rateLimitError).slice(0, 240)}\``);
   if (extra.staleTodo && reason !== "stale_todo") lines.push("- todo 语义长期未更新：本轮先对齐真实进度。");
   if (typeof extra.pending === "number" && extra.pending > 0) lines.push(`- todo 剩 ${extra.pending} 条未完成：只推进当前任务范围内的条目。`);
   // 2026-11-06 nudge 瘦身：固定协议（~130 字/条）只在首次与每第 8 次注入，其余轮只带首行指令。
@@ -1836,6 +1954,9 @@ export default function autoContinue(pi: ExtensionAPI) {
   /** 2026-12-19：长跑轮 DONE 已续跑次数（上限 DONE_LONG_RUN_MAX_CONTINUES）。 */
   let doneLongRunContinues = 0;
   let errorNudges = 0;
+  let rateLimitWaits = 0;
+  let completionVerifyNudged = false;
+  let completionVerifyState: { ok: boolean; command: string; output: string } | null = null;
   let subagentWorkContinues = 0;
   let doneContradictionNudged = false;
   let doneRunningNudged = false;   // 2026-12-20：DONE 但进程仍在跑 → 先纠正去登记 bg_watch
@@ -1957,6 +2078,9 @@ export default function autoContinue(pi: ExtensionAPI) {
     questionNudged = false;
     errorNudged = false;
     errorNudges = 0;
+    rateLimitWaits = 0;
+    completionVerifyNudged = false;
+    completionVerifyState = null;
     blockerNudges = 0;
     doneLongRunContinues = 0;
     subagentWorkContinues = 0;
@@ -2245,6 +2369,9 @@ export default function autoContinue(pi: ExtensionAPI) {
     questionNudged = false;
     errorNudged = false;
     errorNudges = 0;
+    rateLimitWaits = 0;
+    completionVerifyNudged = false;
+    completionVerifyState = null;
     blockerNudges = 0;
     doneLongRunContinues = 0;
     subagentWorkContinues = 0;
@@ -2573,8 +2700,24 @@ export default function autoContinue(pi: ExtensionAPI) {
       enabled = true;
       receipt({ event: "env_off_overridden", source: ENV_OVERRIDE });
     }
+    // 2026-12-24：可选外部完成校验（配置了命令且本轮以 DONE 收尾时实跑一次；只认 exit 0）。
+    const cvCmd = DONE.test(closingMarkerText(text)) && String(event?.outcome ?? "completed") === "completed"
+      ? completionVerifyCommand(sessionIdFromCtx(ctx, event))
+      : "";
+    if (cvCmd) {
+      const res = runCompletionVerify(cvCmd, String(ctx?.cwd ?? process.cwd()));
+      completionVerifyState = { ok: res.ok, command: cvCmd, output: res.output };
+      receipt({ event: "completion_verify", command: cvCmd, ok: res.ok, code: res.code, ms: res.ms, output: res.output.slice(0, 300) });
+    } else {
+      completionVerifyState = null;
+    }
+    const cv = completionVerifyState;
 
     const decision = decideContinuation({
+      rateLimitWaits,
+      completionVerifyConfigured: Boolean(cv),
+      completionVerifyOk: Boolean(cv?.ok),
+      completionVerifyNudged,
       authAskNudged,
       blockerNudged,
       enabled,
@@ -2879,6 +3022,8 @@ export default function autoContinue(pi: ExtensionAPI) {
     if (decision.reason.startsWith("blocker_nudge")) blockerNudges += 1;
     if (decision.reason === "error_retry") errorNudged = true;
     if (decision.reason.startsWith("error_retry")) errorNudges += 1;
+    if (decision.reason === "error_rate_limit_wait") rateLimitWaits += 1;
+    if (decision.reason === "completion_verify_failed") completionVerifyNudged = true;
     if (decision.reason === "subagent_pending_work") subagentWorkContinues += 1;
     if (decision.reason === "done_contradiction") doneContradictionNudged = true;
     if (decision.reason === "verify_first") verifyNudged = true;
@@ -2920,6 +3065,12 @@ export default function autoContinue(pi: ExtensionAPI) {
         }
       }
     }
+    if (decision.reason === "error_rate_limit_wait") {
+      const errText = String(assistant?.errorMessage ?? "");
+      const waitMs = rateLimitWaitMs(errText, rateLimitWaits);
+      receipt({ event: "rate_limit_wait", reason: decision.reason, error: errText.slice(0, 160), wait_ms: waitMs, attempt: rateLimitWaits });
+      if (waitMs > 0) await new Promise((r) => setTimeout(r, waitMs));
+    }
 
     const includeGoal = used === 1 || used % 8 === 0 || userGoal !== lastAnchoredGoal;
     if (includeGoal) lastAnchoredGoal = userGoal;
@@ -2939,6 +3090,9 @@ export default function autoContinue(pi: ExtensionAPI) {
             sameReasonRun: sameContinueReasonRun,
             verifyFailed: verifyFailedNow(),
             lastVerifyCommand: lastVerify && lastVerify.editVersion === editVersion ? lastVerify.command : undefined,
+            completionVerifyCommand: decision.reason === "completion_verify_failed" ? completionVerifyState?.command : undefined,
+            completionVerifyOutput: decision.reason === "completion_verify_failed" ? completionVerifyState?.output : undefined,
+            rateLimitError: decision.reason === "error_rate_limit_wait" ? String(assistant?.errorMessage ?? "").slice(0, 300) : undefined,
             judgeNext: decision.reason === "judge_continue" ? judgeNext : undefined,
           }),
           display: true,
@@ -3092,7 +3246,7 @@ export default function autoContinue(pi: ExtensionAPI) {
     const text = textOf(assistant);
     // 有 toolCall 的 assistant 不会 settle 到这里；空文本 turn 才是典型 aborted 现场。
     if (hasToolCall(assistant)) return;
-    if (text && (BLOCKER.test(text) || DONE.test(text))) {
+    if (text && (BLOCKER.test(closingMarkerText(text)) || DONE.test(closingMarkerText(text)))) {
       // 已有明确收尾语义：交给 settle 门判断（若 settle 没跑，就是它自己写了收尾）。
       return;
     }
