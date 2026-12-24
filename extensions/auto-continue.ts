@@ -56,11 +56,17 @@ export interface RotateInput {
   pendingSubagents: number;
   /** 本会话已经轮转过（交接文件已写）：不再重复轮转，避免每次手动「继续」都被同一条件再次拦停。 */
   alreadyRotated?: boolean;
+  /** 2026-12-24：长跑进行中（owner 要求做到 DONE），轮转停会打断无人值守任务 → 不转。 */
+  longRun?: boolean;
+  /** 2026-12-24：还有未完成 todo 时仍在推进；轮转停会丢连续性 → 不转。 */
+  pendingTodos?: number;
 }
 
 export function shouldRotateSession(i: RotateInput): boolean {
   if (i.alreadyRotated) return false;
+  if (i.longRun) return false;
   if (i.pendingSubagents > 0) return false;
+  if ((i.pendingTodos ?? 0) > 0) return false;
   // 改过文件未过验收 = 验证还没收口，先让 verify_first 把活验完（评审条件③）。
   if (i.dirty && !i.verified) return false;
   return i.compactions >= ROTATE_COMPACTIONS || i.ageMs >= ROTATE_MAX_AGE_MS;
@@ -227,7 +233,7 @@ const LONG_RUN_REQUEST = new RegExp(
 );
 
 // 用户明确要求"先停/等我回复"：本轮禁止自动续跑（尊重节奏，不抢跑）。
-const PACING_STOP = /(?:先|暂|稍)停(?!用|掉)|停下来|停一下|等我(?:回复|确认|说|指令)|等我|我回复后再|先汇报再等|不要继续|别继续/i;
+const PACING_STOP = /(?<!呼吸|睡眠|心室|心脏)(?:先|暂|稍)停(?!用|掉|通知|提醒|告警|服务|功能|按钮|设置|模式|页面|状态|键|菜单|选项|消息|测试|药)|停下来|停一下|等我(?:回复|确认|说|指令)|等我|我回复后再|先汇报再等|不要继续|别继续/i;
 
 // ── 常驻禁令（2026-10-30 事故）：owner 的「停/不许/不允许/禁止」必须能穿透 auto-continue。
 // 事故现场：owner 只写了 "stop～" 与 "不允许有弹窗脚本存在"，PACING_STOP 一条都不命中，
@@ -455,7 +461,7 @@ export const STOP_LABEL: Record<string, string> = {
   authorization_ask: "等你授权", owner_question_repeat: "等你回答", pacing_stop: "你让停", stop_latched: "停止锁",
   done_wait: "已完成（剩余待办等外部条件）", external_wait: "外部条件等待中",
   disabled: "自动续跑关闭", budget: "续跑次数用完", wall_clock: "超时", no_progress: "无进展熔断", wave_none_fuse: "空转熔断",
-  "outcome:error": "出错", settled: "本段结束", rotate_session: "已轮转新会话", subagent_pending: "等子代理",
+  "outcome:error": "出错", "outcome:error_fatal": "出错（不可重试）", settled: "本段结束", rotate_session: "已轮转新会话", subagent_pending: "等子代理",
 };
 export function stopLabel(reason: string): string { return STOP_LABEL[reason] ?? reason; }
 // 请 owner 提供具体输入（账号/路径/文件），不是技术方案选择，允许停。
@@ -478,7 +484,7 @@ const SOFT_DECISION_HANDOVER = /需要你(?:确认|决定|选择|拍板|定)|你
 // - 补 bun test/run/x（本机主力 runner，3 天 109 次漏记）、grep/rg -c -q（产物回读）、
 //   bash/sh 跑 .sh 验收脚本、python3 -c/- heredoc（350 次漏记）、md5、wget。
 export const VERIFY_COMMAND =
-  /(?:^|\s)(?:pytest|npm\s+(?:run\s+)?test|node\s+\S*(?:check|test)|--check|go\s+test|cargo\s+test|swift\s+test|python3?\s+(?:-m|-c|-)|curl(?=\s)|wget(?=\s)|shasum|sha256sum|md5(?=\s)|tsc|eslint|biome|vitest|jest|bun\s+(?:test|run|x)|bash\s+-n|(?:bash|sh)\s+[^\s]*\.sh\b|grep\s+-[cq]|rg\s+-[cq])(?:\b|\s)|\.test\.(?:ts|js|py)\b/i;
+  /(?:^|\s)(?:pytest|npm\s+(?:run\s+)?test|node\s+\S*(?:check|test)|--check|go\s+test|cargo\s+test|swift\s+test|python3?\s+(?:-m|-c|-)|curl(?=\s)|wget(?=\s)|shasum|sha256sum|md5(?=\s)|tsc|eslint|biome|vitest|jest|bun\s+(?:test|run|x)|bash\s+-n|(?:bash|sh)\s+[^\s]*\.sh\b|grep\s+-[cq]|rg\s+-[cq]|tar\s+-t\w*|gzip\s+-t|(?:diff|cmp|wc|stat|file)(?=\s)|launchctl\s+list|pgrep(?=\s)|unzip\s+-l)(?:\b|\s)|\.test\.(?:ts|js|py)\b/i;
 
 // 2026-12-16（四方会审 B）：验收命令必须和改动相关，不能拿无关的 `grep -c`/`curl`
 // 冒充验收。强验证器（测试/类型检查/语法检查）一律放行；其余命令必须提到改过的文件名。
@@ -514,7 +520,7 @@ const SHELL_EDIT = [
 const COMPLETION_CLAIM =
   /已验证|验证通过|测试通过|校验通过|已确认|回读|PASS\b|已创建|已写入|已修改|已完成|已部署|已修复/i;
 const NO_VERIFY_EXPLANATION =
-  /无需(?:运行)?验收|不需要(?:运行)?验收|纯文档|只读(?:任务|盘点)|不涉及(?:代码|运行)|no\s+verification\s+needed/i;
+  /无需(?:运行)?验收|不需要(?:运行)?验收|不需要再验收|无需再验收|不必(?:再)?验收|验收依据沿用|沿用(?:上次|前次|已有)验收|纯文档|只读(?:任务|盘点)|不涉及(?:代码|运行)|挂机状态|单纯等待|等待(?:时间条件|时间窗|条件|窗口)|只(?:做|是)?状态(?:同步|回报)|no\s+verification\s+needed/i;
 const EDIT_TOOLS = new Set(["edit", "write", "multiedit", "notebookedit"]);
 
 // 上一条自述"接下来要执行"（只作非长跑轮的补充信号，避免把建议当成未完成）。
@@ -535,6 +541,8 @@ export type ContinuationDecision = { action: "continue" | "stop"; reason: string
 export type ContinuationInput = {
   enabled: boolean;
   outcome: string;
+  /** 2026-12-24：assistant errorMessage，用于识别不可重试的 provider 400（不再盲重试 3 次）。 */
+  errorMessage?: string;
   used: number;
   budget: number;
   elapsedMs: number;
@@ -691,6 +699,9 @@ export const TODO_STALE_TOOLS = 24;
 export const WAVE_NONE_FUSE = 2;
 
 /** 传输类错误：连接断开、流被切断、服务重启。不含 4xx 业务错误。 */
+/** 2026-12-24：不可重试的 provider 请求错误（400 invalid_request / 图片数超限 / 上下文超长）——重试只会同样失败。 */
+export const NON_RETRYABLE_PROVIDER_ERROR =
+  /invalid_request_error|maximum of \d+ images|context[_ ]length[_ ]exceeded|prompt is too long|input is too long|max_tokens[^\n]{0,30}exceed|request too large|too many images|image[^\n]{0,30}(?:exceed|too large|too many)|\b400\s+Bad Request\b/i;
 export const TRANSPORT_ERROR = /Connection error|terminated|Stream ended without finish_reason|This operation was aborted|ECONNRESET|ECONNREFUSED|socket hang up|fetch failed|other side closed|502|503|504/i;
 /** 2026-12-06：压缩后等 run 空闲再补判续跑的上限/步长。 */
 export const POST_COMPACT_WAIT_MS = Number(process.env.PI_POST_COMPACT_WAIT_MS ?? 20_000);
@@ -748,6 +759,8 @@ export function decideContinuation(input: ContinuationInput): ContinuationDecisi
   // 瞬时错误（连接/SSE/服务重启）而不是真实失败。允许每个用户请求最多恢复一次，
   // 但必须先过 stop/pacing/D4/预算/墙钟门；nudge 明确要求先核对副作用、不盲目重放写操作。
   if (input.outcome === "error") {
+    if (NON_RETRYABLE_PROVIDER_ERROR.test(String(input.errorMessage ?? "")))
+      return { action: "stop", reason: "outcome:error_fatal" };
     const retries = input.errorNudges ?? (input.errorNudged ? 1 : 0);
     if (retries < ERROR_RETRY_MAX) {
       return { action: "continue", reason: retries === 0 ? "error_retry" : "error_retry_2" };
@@ -1437,6 +1450,11 @@ export function nudge(
 }
 
 /** 连续同理由续跑的升级/熔断（2026-11-01）。纯函数，便于单测。 */
+/** 2026-12-24：有界长跑理由不计入同理由熔断（仍受 todo/无进展/预算等其它熔断约束）。 */
+export function isBoundedLongRunReason(reason: string): boolean {
+  return reason === "long_run" || reason === "done_long_run" || reason === "run_until" || reason === "run_until_next";
+}
+
 export function nextReasonStreak(
   lastReason: string,
   reason: string,
@@ -2514,6 +2532,7 @@ export default function autoContinue(pi: ExtensionAPI) {
       blockerNudged,
       enabled,
       outcome: String(event?.outcome ?? "completed"),
+      errorMessage: String(assistant?.errorMessage ?? ""),
       used,
       budget,
       elapsedMs: startedAt ? Date.now() - startedAt : 0,
@@ -2572,8 +2591,9 @@ export default function autoContinue(pi: ExtensionAPI) {
 
     // 连续同理由续跑：≥3 次升级提示，≥5 次熔断（2026-11-01 实测最长 8 次同理由空转）。
     if (decision.action === "continue") {
-      // 用户显式要求长跑（long_run）不受同理由熔断约束；否则会把"不要停"变成"5 次就停"。
-      if (decision.reason === "long_run") {
+      // 2026-12-24：有界长跑理由（用户明确要求做到 DONE/时间盒）不计入同理由熔断；
+      // 之前只豁免 long_run，done_long_run 续 4 次后被 same_reason_loop 打断。
+      if (isBoundedLongRunReason(decision.reason)) {
         lastContinueReason = "";
         sameContinueReasonRun = 0;
       } else {
@@ -2625,7 +2645,7 @@ export default function autoContinue(pi: ExtensionAPI) {
         const first = Number(rec?.first_seen || Date.now());
         const ageMs = Math.max(0, Date.now() - first);
         const compactions = Number(rec?.compactions || 0);
-        if (shouldRotateSession({ compactions, ageMs, dirty, verified, pendingSubagents: pendingSubagents.size, alreadyRotated: Boolean(rec?.rotated_at) })) {
+        if (shouldRotateSession({ compactions, ageMs, dirty, verified, pendingSubagents: pendingSubagents.size, alreadyRotated: Boolean(rec?.rotated_at), longRun: longRunRequested, pendingTodos })) {
           const md = renderHandoff({
             sessionId: sid,
             goal: userGoal,

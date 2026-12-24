@@ -1665,3 +1665,59 @@ assert.equal(
 // disabled 开关关闭时仍立即 stop（enabled=false 是 owner 闸门，不被文本绕过）
 assert.equal(decideContinuation({ ...base, enabled: false, lastText: noCloseFixtures[0], segmentTools: 10 }).reason, "disabled");
 console.log("PASS: 无收口行回放（enabled 必续 / D4 仍停 / disabled 仍停）");
+
+// 2026-12-24 残余限制回归（轮转一次性 / 同理由豁免 / 等待收口 / 不可重试 400 / pacing 误判 / 只读验收）
+import {
+  shouldRotateSession as _srs,
+  isBoundedLongRunReason as _iblr,
+  NON_RETRYABLE_PROVIDER_ERROR as _nrpe,
+} from "../extensions/auto-continue.ts";
+{
+  const rot = { compactions: 3, ageMs: 1, dirty: false, verified: false, pendingSubagents: 0 };
+  assert.equal(_srs(rot), true);
+  assert.equal(_srs({ ...rot, alreadyRotated: true }), false);
+  assert.equal(_srs({ ...rot, longRun: true }), false);
+  assert.equal(_srs({ ...rot, pendingTodos: 1 }), false);
+  assert.equal(_srs({ ...rot, pendingSubagents: 1 }), false);
+  assert.equal(_srs({ ...rot, dirty: true, verified: false }), false);
+  assert.equal(_srs({ ...rot, dirty: true, verified: true }), true);
+  console.log("PASS: 轮转门——已轮转/长跑/有 todo/有子代理/未验收都不重复停");
+}
+{
+  assert.equal(_iblr("long_run"), true);
+  assert.equal(_iblr("done_long_run"), true);
+  assert.equal(_iblr("run_until"), true);
+  assert.equal(_iblr("run_until_next"), true);
+  assert.equal(_iblr("blocker"), false);
+  assert.equal(nextReasonStreak("blocker", "blocker", 4).cap, true);
+  console.log("PASS: 同理由熔断豁免有界长跑（done_long_run 不再第 4 次被打断）");
+}
+{
+  const d = "DONE: 复核完成，验收依据沿用上次全绿回执（未改代码）。";
+  assert.equal(decideContinuation({ ...base, lastText: d, pendingTodos: 0, dirty: true, verified: false }).reason, "done");
+  assert.equal(decideContinuation({ ...base, lastText: "DONE: 挂机状态已确认，等待时间条件 06:00。", pendingTodos: 0, dirty: true, verified: false }).reason, "done");
+  assert.equal(decideContinuation({ ...base, lastText: "DONE: 剩余 pending 等 06:00 时间窗触发条件再跑。", pendingTodos: 1, dirty: false, verified: false }).reason, "done_wait");
+  console.log("PASS: 等待/状态型 DONE 按说明或 done_wait 安静收口，不再误报未验收/待办未清");
+}
+{
+  const img = "400 invalid_request_error: maximum of 20 images allowed";
+  assert.ok(_nrpe.test(img));
+  assert.equal(decideContinuation({ ...base, outcome: "error", errorMessage: img, errorNudges: 0 }).reason, "outcome:error_fatal");
+  assert.equal(decideContinuation({ ...base, outcome: "error", errorMessage: "context_length_exceeded", errorNudges: 0 }).reason, "outcome:error_fatal");
+  assert.equal(decideContinuation({ ...base, outcome: "error", errorMessage: "Connection error", errorNudges: 0 }).reason, "error_retry");
+  assert.equal(decideContinuation({ ...base, outcome: "error", errorMessage: "Connection error", errorNudges: 3 }).reason, "outcome:error");
+  console.log("PASS: 不可重试 provider 400 直接 error_fatal；传输错误仍按原重试");
+}
+{
+  assert.equal(detectPacingStop("睡眠呼吸暂停通知在哪里开"), false);
+  assert.equal(detectPacingStop("暂停通知服务怎么关"), false);
+  assert.equal(detectPacingStop("先停一下，等我确认"), true);
+  assert.equal(detectPacingStop("暂停，等我回复"), true);
+  console.log("PASS: pacing 误判修复——呼吸暂停/暂停通知不再当 owner 让停");
+}
+{
+  for (const c of ["tar -tzf /tmp/a.tgz", "gzip -t /tmp/a.gz", "diff -q /tmp/a /tmp/b", "cmp -s /tmp/a /tmp/b", "wc -l /tmp/a", "stat -f %z /tmp/a", "launchctl list", "pgrep -fl runner", "unzip -l /tmp/a.zip"]) {
+    assert.ok(VERIFY_COMMAND.test(c), c);
+  }
+  console.log("PASS: VERIFY_COMMAND 覆盖只读验收（tar -t/gzip -t/diff/cmp/wc/stat/launchctl/pgrep/unzip -l）");
+}

@@ -36,6 +36,24 @@
     recently in the current segment (within 6 non-browser tools); older browser
     work no longer freezes unrelated long-task continuations with a stale
     `stop_latched` warning.
+- Residual fixes from live replay (2026-12-24):
+  - Rotation guards: skip rotation when already rotated, when a long run is
+    active, when todos remain pending, when subagents are pending, or when
+    unverified edits exist; persist `rotated_at` so one session stops at most
+    once. Prevents repeated `rotate_session` interruptions mid-long-run.
+  - `same_reason_loop` fuse now exempts bounded long-run reasons
+    (`long_run`, `done_long_run`, `run_until`, `run_until_next`).
+  - Waiting/status-only `DONE` explanations (`验收依据沿用`, `挂机状态`,
+    `不需要再验收`, etc.) count as no-verify explanations; `PENDING_WAIT`
+    with pending todos settles quietly as `done_wait`.
+  - Non-retryable provider errors (400 `invalid_request_error`, image count,
+    context length, request too large) stop immediately as
+    `outcome:error_fatal` instead of retrying three times.
+  - Fix pacing false positive: `睡眠呼吸暂停通知` / `暂停通知` no longer match
+    the owner "stop" pattern.
+  - Broaden `VERIFY_COMMAND` for read-only verification: `tar -t*`,
+    `gzip -t`, `diff`, `cmp`, `wc`, `stat`, `file`, `launchctl list`,
+    `pgrep`, `unzip -l`.
 
 ## 1.0.0 - 2026-12-21
 
