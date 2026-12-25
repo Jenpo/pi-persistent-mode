@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+- Sync the repository mirror with the live production extensions (2026-12-25):
+  - `auto-continue`: add long-run timeboxes (`parseRunUntil`, `RUN_UNTIL`,
+    `loadRunUntil`/`saveRunUntil`, deadline wrap-up turn, `run_until`,
+    `run_until_next`, `run_until_verify`, `run_until_exhausted`), gate triage
+    (`gateTriageKind` → `gate_triage_credential` / `gate_triage_object`),
+    closeout evidence (`isCloseoutCall` → `done_closeout`), residual-work and
+    wait-aware DONE handling (`done_residual`, `bg_wait_parallel`,
+    `DONE_WAITING`), persistent-blocker deduplication (`blockerSeen` →
+    `blocker_standing`), bounded `done_long_run` reviews, lane recovery after
+    transport aborts (`lane_recover`, `classifyAbort`, `nextLaneStepMs`),
+    implicit long-run detection for colloquial owner requests, automatic
+    rotation resume prompts (`rotateResumePrompt`), `research_skipped` using
+    `search_reach`/`market_recall`, and `done_long_run` nudges that always
+    include the original task and ask for item-by-item verification.
+  - `background-tasks`: persist `session_file`/`owner_pid`, and add
+    `adoptTasks` so `/pi-rotate` moves unnotified background tasks to the new
+    session.
+  - Keep the live production regression suites mirrored (`tests/auto-continue*.test.ts`,
+    `tests/background-tasks.test.ts`); all 17 tests pass.
+
 - Remove todo-staleness stop interceptions (owner 2026-12-24/25): todos that
   are stale, never created, not progressing, or unrefreshed at closeout now
   always continue with a `todo_force_refresh` nudge instead of stopping
@@ -20,15 +40,15 @@
   will wake the session.
 - Add `docs/AUDIT-2026-12.md` with aggregated production replay findings from
   real Pi long-task sessions.
-- Refine D4 classification for technical/project autonomy: authorization or
-  approval asks about code, config, scripts, files, switches, tests, local
-  deployment, or implementation choices are treated as self-decidable owner
-  questions (nudged once to decide and record a decision) instead of hard
-  `authorization_ask` stops. Genuine D4 boundaries (payment, irreversible
-  deletion of important content/assets, public release/launch, credentials or
-  login/captcha, permission expansion, cross-machine or production writes,
-  physical power actions) remain hard stops. Technical `NEED_DECISION:` lines
-  also route to the self-decide nudge.
+- Refine authorization/D4 gate handling for technical/project autonomy:
+  credential/login/permission asks and requests to authorize non-D4 objects
+  (code, config, scripts, files, switches, tests, local deployment, document
+  reversion) first route to one self-triage nudge (`gate_triage_credential` /
+  `gate_triage_object`) instead of immediately hard-stopping. Genuine D4
+  boundaries (payment, irreversible deletion of important content/assets,
+  public release/launch, credentials or login/captcha, permission expansion,
+  cross-machine or production writes, physical power actions) remain hard
+  stops.
 - Broaden external-wait detection for `BLOCKED`/`DONE` texts: device offline or
   unreachable (`WP`/host/service), sleep, scheduled windows (`白班窗口`/`夜窗`/
   `QUEUED`), still-running training steps, and "waiting for recovery/release"

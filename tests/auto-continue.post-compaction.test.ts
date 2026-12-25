@@ -25,17 +25,17 @@ const base: PostCompactionInput = {
 };
 const d = (o: Partial<PostCompactionInput>) => decidePostCompaction({ ...base, ...o });
 
-test("Case 1: post-run threshold compaction, settle never ran, progress text + 1 pending todo -> resume", () => {
+test("Mac case 1: post-run threshold compaction, settle never ran, progress text + 1 pending todo -> resume", () => {
 	const r = d({ lastStop: "stop", lastHasTool: false, lastText: "▸ 已查到：sweep 正在按批重裁，前 3 批成功。", pendingTodos: 1 });
 	assert.equal(r.resume, true);
 	assert.equal(r.reason, "pending_todos");
 });
 
-test("Case 2: compaction mid tool loop, run went idle -> resume (interrupted)", () => {
+test("Mac case 2: compaction mid tool loop, run went idle -> resume (interrupted)", () => {
 	assert.deepEqual(d({}), { resume: true, reason: "interrupted_by_compaction" });
 });
 
-test("Case 3: context-cap manual compaction after lane error -> resume", () => {
+test("Mac case 3: context-cap manual compaction after lane error -> resume", () => {
 	const r = d({ compactReason: "manual", byContextCap: true, lastStop: "error", lastHasTool: false, lastText: "" });
 	assert.equal(r.resume, true);
 });
@@ -64,7 +64,7 @@ test("no resume: explicit settle stop, DONE/BLOCKED text, latches, budget", () =
 	assert.equal(d({ wallExceeded: true }).reason, "wall_exceeded");
 });
 
-test("merged rule: DONE-family settle stop before compaction -> one resume (re-confirm at smaller context)", () => {
+test("merged Mac rule: DONE-family settle stop before compaction -> one resume (re-confirm at smaller context)", () => {
 	for (const reason of ["done", "done_unverified", "done_with_pending_todos", "done_with_pending_subagent"]) {
 		const r = d({ compactReason: "manual", byContextCap: true, lastStop: "stop", lastHasTool: false,
 			lastText: "DONE: 已完成", settleBeforeCompaction: { action: "stop", reason } });

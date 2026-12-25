@@ -2,7 +2,7 @@
  * background-tasks — Pi 版「后台任务 + 完成事件通知」最小闭环（2026-12-19，MVP-2）
  *
  * 来源：四方会审（RV-20261219-pi-control-diff，单席 GPT ACCEPT_WITH_CONDITIONS）P0-1：
- *   Claude Code keeps follow-up on long jobs via background bash + Monitor task notifications
+ *   Air M5 Claude 的跟进靠 82 次 Bash run_in_background + 10 次 Monitor → 98 条 task-notification
  *   自动唤醒；Pi core bash 没有 run_in_background，ctx_execute background 7d 使用 0 次。
  * 本扩展只做最小生命周期：registry / runner / monitor / notification / result retrieval / orphan 标记。
  *
@@ -27,6 +27,9 @@ export interface BgTask {
   label: string;
   command: string;
   session_id: string;
+  /** 2026-12-24：会话文件路径（adoptTasks 轮转搬运用）。 */
+  session_file?: string;
+  owner_pid?: number;
   cwd: string;
   pid: number;
   status: BgStatus;
@@ -44,7 +47,7 @@ export interface BgTask {
 
 const TERMINAL = new Set<BgStatus>(["completed", "failed", "timed_out", "cancelled", "orphaned"]);
 
-/** 2026-12-19：超时包装——命令跑在独立进程组，超时 TERM→KILL 整组，退出码 124。 */
+/** 2026-12-19（Air decision 复审）：超时包装——命令跑在独立进程组，超时 TERM→KILL 整组，退出码 124。 */
 export const TIMEOUT_PL =
   'my $t=shift; my $p=fork; if(!$p){setpgrp(0,0); exec @ARGV or exit 127} $SIG{ALRM}=sub{kill "TERM",-$p; sleep 2; kill "KILL",-$p; exit 124}; alarm $t; waitpid($p,0); my $s=$?; exit(($s & 127) ? 128+($s & 127) : $s >> 8)';
 
@@ -82,13 +85,13 @@ export function tailFile(p: string, maxChars = 4000): string {
   }
 }
 
-/** 2026-12-19：取 stdout 最后一行非空内容，给状态栏用。 */
+/** 2026-12-19（Air decision）：取 stdout 最后一行非空内容，给状态栏用。 */
 export function lastLine(text: string): string {
   const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
   return lines.length ? lines[lines.length - 1] : "";
 }
 
-/** 2026-12-19：CLI 状态栏文案——`后台 N 跑 · ok/total 完成 · <label> <分钟>m · <最后一行输出>`。 */
+/** 2026-12-19（Air decision）：CLI 状态栏文案——`后台 N 跑 · ok/total 完成 · <label> <分钟>m · <最后一行输出>`。 */
 export function statusLine(tasks: BgTask[]): string | undefined {
   const running = tasks.filter((t) => t.status === "running");
   const recentDone = tasks.filter(
@@ -162,7 +165,26 @@ export function listTasks(sessionId?: string): BgTask[] {
   return out.sort((a, b) => (a.started_at ?? 0) - (b.started_at ?? 0));
 }
 
-/** 2026-12-19：auto-continue 用——本会话还有在跑的后台任务吗（有就说明「等」挂在事件上，不该再逼续跑）。 */
+/**
+ * 2026-12-24：会话轮转（/pi-rotate → newSession）后，旧会话登记的后台任务跟着搬到新会话。
+ * 只搬「未通知」的任务；已通知的终态任务留原处。返回搬动条数。
+ */
+export function adoptTasks(fromFile: string, toSid: string, toFile: string): number {
+  if (!fromFile || !toSid || fromFile === toFile) return 0;
+  let n = 0;
+  for (const t of listTasks()) {
+    if (t.session_file !== fromFile || t.notified) continue;
+    const cur = readTask(t.id) ?? t;
+    cur.session_id = toSid;
+    cur.session_file = toFile;
+    cur.owner_pid = process.pid;
+    writeTask(cur);
+    n += 1;
+  }
+  return n;
+}
+
+/** 2026-12-19（Air delta C1）：auto-continue 用——本会话还有在跑的后台任务吗（有就说明「等」挂在事件上，不该再逼续跑）。 */
 export function runningForSession(sessionId: string): BgTask[] {
   if (!sessionId) return [];
   return listTasks(sessionId).filter((t) => t.status === "running" && pidAlive(t.pid));
@@ -194,7 +216,7 @@ export function reconcile(t: BgTask): BgTask {
   }
   if (exitText !== "" && /^-?\d+$/.test(exitText)) {
     const rc = Number(exitText);
-    // 2026-12-19：超时 rc=124 → timed_out（与 GNU timeout 一致），其它非 0 → failed。
+    // 2026-12-19（Air decision）：超时 rc=124 → timed_out（与 GNU timeout 一致），其它非 0 → failed。
     transition(t, rc === 0 ? "completed" : rc === 124 ? "timed_out" : "failed", rc);
     writeTask(t);
     return t;
@@ -255,7 +277,7 @@ function killGroup(t: BgTask, next: BgStatus, reason: string): BgTask {
   return cur;
 }
 
-/** 2026-12-19：bg_watch —— 把「等条件」变成一个会自己结束的后台命令（rc=0 满足，超时 rc=124）。 */
+/** 2026-12-19（Air delta B）：bg_watch —— 把「等条件」变成一个会自己结束的后台命令（rc=0 满足，超时 rc=124）。 */
 export function watchCommand(check: string, intervalS: number, maxHours: number): string {
   const iv = Math.max(10, Math.floor(intervalS));
   const deadline = Math.max(60, Math.floor(maxHours * 3600));
@@ -277,6 +299,7 @@ export function spawnTask(opts: {
   cwd?: string;
   timeout_ms?: number;
   session_id?: string;
+  session_file?: string;
 }): BgTask {
   const id = newId();
   const dir = taskDir(id);
@@ -288,7 +311,7 @@ export function spawnTask(opts: {
   const shq = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
   const timeoutMs = opts.timeout_ms && opts.timeout_ms > 0 ? opts.timeout_ms : 0;
   const secs = Math.max(1, Math.ceil(timeoutMs / 1000));
-  // 2026-12-19：命令跑在自己的进程组里，超时 TERM→KILL 整组，退出码 124
+  // 2026-12-19（Air decision 复审）：命令跑在自己的进程组里，超时 TERM→KILL 整组，退出码 124
   // （macOS 没有 GNU timeout；旧写法超时后 exit_code 为 null，子进程成孤儿继续跑）。
   const runLine = timeoutMs
     ? `perl -e ${shq(TIMEOUT_PL)} ${secs} /bin/sh -c "$PI_BG_COMMAND" >> "$PI_BG_STDOUT" 2>> "$PI_BG_STDERR"`
@@ -328,6 +351,8 @@ export function spawnTask(opts: {
     label: String(opts.label ?? "").slice(0, 120),
     command: opts.command,
     session_id: String(opts.session_id ?? ""),
+    session_file: String(opts.session_file ?? ""),
+    owner_pid: process.pid,
     cwd: opts.cwd && fs.existsSync(opts.cwd) ? opts.cwd : process.cwd(),
     pid: Number(child.pid ?? 0),
     status: "running",
@@ -360,7 +385,7 @@ export function spawnTask(opts: {
     writeTask(cur);
   });
   if (t.timeout_ms) {
-    // 2026-12-19：超时由 run.sh 里的 perl alarm 负责（整组 TERM→KILL，rc=124 写 exit 文件）。
+    // 2026-12-19（Air decision）：超时由 run.sh 里的 perl alarm 负责（整组 TERM→KILL，rc=124 写 exit 文件）。
     // JS 定时器只做兑底，须晚于 perl 的 2s TERM→KILL 窗口，否则会先杀掉外层 perl 导致 rc 写不出去。
     const timer = setTimeout(() => {
       const cur = readTask(id) ?? t;
@@ -392,6 +417,16 @@ export function taskSummary(t: BgTask, includeOutput = false, tailChars = 3000):
     s.stderr_tail = tailFile(t.stderr_path, tailChars);
   }
   return s;
+}
+
+function sessionFileOf(ctx: any): string {
+  try {
+    const f = ctx?.sessionManager?.getSessionFile?.();
+    if (f) return String(f);
+  } catch {
+    /* noop */
+  }
+  return "";
 }
 
 function sessionIdOf(ctx: any): string {
@@ -480,6 +515,7 @@ export default function backgroundTasks(pi: ExtensionAPI): void {
               cwd: params?.cwd,
               timeout_ms: hours * 3600_000 + 120_000,
               session_id: sessionIdOf(ctx),
+              session_file: sessionFileOf(ctx),
             });
             const out = {
               task_id: t.id,
@@ -498,6 +534,7 @@ export default function backgroundTasks(pi: ExtensionAPI): void {
               cwd: params?.cwd,
               timeout_ms: Number(params?.timeout_ms) > 0 ? Number(params.timeout_ms) : undefined,
               session_id: sessionIdOf(ctx),
+              session_file: sessionFileOf(ctx),
             });
             const out = {
               task_id: t.id,
@@ -559,7 +596,7 @@ export default function backgroundTasks(pi: ExtensionAPI): void {
       if (!isTerminal(t.status) || t.notified) continue;
       const notify = String(process.env.PI_BG_NOTIFY ?? "1") !== "0";
       if (!notify) continue;
-      // 2026-12-19：无头 `pi -p` 里进程随本轮结束退出，进程内 followUp 那一轮永远不会跑；
+      // 2026-12-19（Air delta A）：无头 `pi -p` 里进程随本轮结束退出，进程内 followUp 那一轮永远不会跑；
       // 已记 notified=true 则 launchd 兜底也不接 → 事件静默丢失。无 UI 时不在进程内发，留给 bin/pi_bg_resume.py。
       if (!ctx?.hasUI && process.env.PI_BG_NOTIFY_HEADLESS !== "1") continue;
       // 只唤醒“这个任务的会话”：session_id 匹配，或旧任务没写 session_id。
@@ -594,7 +631,7 @@ export default function backgroundTasks(pi: ExtensionAPI): void {
         }
       }
     }
-    // 2026-12-19：CLI 状态栏显示后台进度（只在有 UI 时设，无 UI 不碰）。
+    // 2026-12-19（Air decision）：CLI 状态栏显示后台进度（只在有 UI 时设，无 UI 不碰）。
     try {
       const line = statusLine(mine);
       if (line !== lastStatus && ctx?.hasUI && typeof ctx?.ui?.setStatus === "function") {
@@ -609,6 +646,16 @@ export default function backgroundTasks(pi: ExtensionAPI): void {
   let currentCtx: any = null;
   pi.on("session_start", async (_event: any, ctx: any) => {
     currentCtx = ctx;
+    // 2026-12-24：auto-continue 的 /pi-rotate 在 newSession 前设 __piRotateParent；新会话头里 parentSession 对上才搬任务。
+    try {
+      const g = globalThis as any;
+      const parent = String(ctx?.sessionManager?.getHeader?.()?.parentSession ?? "");
+      if (parent && g.__piRotateParent === parent) {
+        const n = adoptTasks(parent, sessionIdOf(ctx), sessionFileOf(ctx));
+        g.__piRotateParent = undefined;
+        if (n) pi.appendEntry?.("bg_task", { at: new Date().toISOString(), event: "adopt_on_rotate", from: parent, count: n });
+      }
+    } catch { /* 搬不动不影响启动；pi_bg_resume 会按轮转链找到新会话 */ }
     try {
       sweep(ctx);
     } catch {
@@ -635,3 +682,6 @@ export default function backgroundTasks(pi: ExtensionAPI): void {
     }
   });
 }
+
+/** 测试钩子：直接写回 task.json（与内部 writeTask 同路径）。 */
+export function writeTaskForTest(t: BgTask): void { writeTask(t); }

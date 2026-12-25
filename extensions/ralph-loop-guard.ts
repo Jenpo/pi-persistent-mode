@@ -1,7 +1,7 @@
 /**
  * ralph-loop-guard — Pi 版 Ralph Stop-Hook（owner 2026-12-18）
  *
- * 来源：Claude Code's official ralph-loop plugin stop-hook。
+ * 来源：Air M5 Claude Code 官方插件 ralph-loop 的 hooks/stop-hook.sh。
  * Claude 的机制 = Stop hook 拦截「会话退出」，读 transcript 最后一条 assistant 文本；
  *   未命中 completion_promise 就把输出喂回去继续跑，直到 promise 命中或 max_iterations。
  * Pi 的等价物 = agent_settled 事件（回合结束边界）。

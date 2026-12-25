@@ -25,7 +25,7 @@ const pi: any = {
 install(pi);
 for (const n of ["bg_run", "bg_status", "bg_kill", "bg_watch"]) assert.ok(tools.has(n), `missing tool ${n}`);
 
-const ctx: any = { hasUI: true, sessionManager: { getSessionId: () => "sid-bg-test" } };  // 2026-12-19: hasUI 门——测试模拟 TUI 有 UI 场景
+const ctx: any = { hasUI: true, sessionManager: { getSessionId: () => "sid-bg-test" } };  // 2026-12-19: hasUI 门（Air delta A）——测试模拟 TUI 有 UI 场景
 const call = (name: string, params: any) => tools.get(name).execute("tc", params, undefined, undefined, ctx);
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -107,3 +107,35 @@ assert.equal(again.status, "orphaned");
 
 rmSync(dir, { recursive: true, force: true });
 console.log("PASS: background-tasks 生命周期/超时/取消/orphan/幂等通知");
+
+// 2026-12-24：/pi-rotate 后旧会话未通知的后台任务搬到新会话；已通知的留原处。
+{
+  const { adoptTasks } = await import("../extensions/background-tasks.ts") as any;
+  const { mkdtempSync: mk2, rmSync: rm2 } = await import("node:fs");
+  const { tmpdir: td2 } = await import("node:os");
+  const { join: j2 } = await import("node:path");
+  const root2 = mk2(j2(td2(), "bg-adopt-"));
+  const oldEnv = process.env.PI_BG_TASKS_DIR;
+  process.env.PI_BG_TASKS_DIR = root2;
+  try {
+    const t1 = spawnTask({ command: "exit 0", label: "pending", session_id: "OLD", session_file: "/s/old.jsonl" });
+    const t2 = spawnTask({ command: "exit 0", label: "done", session_id: "OLD", session_file: "/s/old.jsonl" });
+    const cur2 = readTask(t2.id)!; cur2.notified = true; cur2.status = "completed"; writeTaskForTest(cur2);
+    // 不同会话的任务不动
+    const t3 = spawnTask({ command: "exit 0", label: "other", session_id: "X", session_file: "/s/x.jsonl" });
+
+    const n = adoptTasks("/s/old.jsonl", "NEW", "/s/new.jsonl");
+    assert.equal(n, 1, "只搬未通知且属于旧会话的 1 条");
+    const moved = readTask(t1.id)!;
+    assert.equal(moved.session_id, "NEW");
+    assert.equal(moved.session_file, "/s/new.jsonl");
+    assert.equal(moved.owner_pid, process.pid);
+    assert.equal(readTask(t2.id)!.session_id, "OLD", "已通知的留原处");
+    assert.equal(readTask(t3.id)!.session_id, "X", "别的会话不动");
+    assert.equal(adoptTasks("/s/new.jsonl", "NEW", "/s/new.jsonl"), 0, "同一会话不搬");
+  } finally {
+    process.env.PI_BG_TASKS_DIR = oldEnv;
+    rm2(root2, { recursive: true, force: true });
+  }
+  console.log("PASS: adoptTasks 轮转后搬未通知后台任务");
+}
