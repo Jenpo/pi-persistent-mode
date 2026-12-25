@@ -189,17 +189,18 @@ assert.equal(
 );
 assert.equal(decideContinuation({ ...base, pendingTodos: 1 }).reason, "pending_todos");
 
-// todo 刷新三连门：首次纠正续跑，第二次仍不动则停（不靠续跑烧预算）。
+// todo 刷新三连门：首次纠正续跑，第二次仍不动也不停，继续强制刷新（不靠停机警告）。
 for (const [flag, first, stuck] of [
-  ["todoNeverStarted", "todo_never_started", "todo_never_started_unrefreshed"],
-  ["todoNoProgress", "todo_no_progress", "todo_no_progress_unrefreshed"],
-  ["todoTailUnrefreshed", "todo_tail_unrefreshed", "todo_tail_unrefreshed_stuck"],
+  ["todoNeverStarted", "todo_never_started", "todo_force_refresh"],
+  ["todoNoProgress", "todo_no_progress", "todo_force_refresh"],
+  ["todoTailUnrefreshed", "todo_tail_unrefreshed", "todo_force_refresh"],
 ] as const) {
   const nudgedFlag = flag === "todoNeverStarted" ? "todoStartedNudged" : flag === "todoNoProgress" ? "todoProgressNudged" : "todoTailNudged";
   // 2026-11-05：尾部门只拦「刷新过但没推进」，测试显式带上同指纹工具数。
   const extra = flag === "todoTailUnrefreshed" ? { todoToolsSameFingerprint: TODO_TAIL_GATE_TOOLS } : {};
   assert.equal(decideContinuation({ ...base, pendingTodos: 2, [flag]: true, ...extra }).reason, first);
-  assert.equal(decideContinuation({ ...base, pendingTodos: 2, [flag]: true, [nudgedFlag]: true, ...extra }).action, "stop");
+  // 2026-12-24 owner：第二次仍不对齐也不停，继续强制刷新 todo。
+  assert.equal(decideContinuation({ ...base, pendingTodos: 2, [flag]: true, [nudgedFlag]: true, ...extra }).action, "continue");
   assert.equal(decideContinuation({ ...base, pendingTodos: 2, [flag]: true, [nudgedFlag]: true, ...extra }).reason, stuck);
   // 没有未完成项时，这三门都不该触发。
   assert.equal(decideContinuation({ ...base, pendingTodos: 0, [flag]: true }).reason, "settled");
@@ -522,11 +523,13 @@ await emit("before_agent_start", { messageType: "user", prompt: "继续，直到
   );
   // 非长跑轮语义不变
   assert.equal(decideContinuation({ ...base, pendingTodos: 0, lastText: "DONE: 全部完成。" }).reason, "done");
-  // 熔断前置：done_long_run 不得绕过 wave_none_fuse / no_progress
-  assert.equal(
-    decideContinuation({ ...base, pendingTodos: 0, longRunRequested: true, waveNoneStreak: 2, lastText: "DONE: 全部完成。" }).reason,
-    "wave_none_fuse",
-  );
+  // 熔断前置：done_long_run 不得绕过 todo_force_refresh / no_progress（todo 未对齐转提示，不停）
+  const waveLong = decideContinuation({ ...base, pendingTodos: 0, longRunRequested: true, waveNoneStreak: 2, lastText: "DONE: 全部完成。" });
+  assert.equal(waveLong.action, "continue");
+  assert.equal(waveLong.reason, "todo_force_refresh");
+  const waveCheckpoint = decideContinuation({ ...base, pendingTodos: 0, segmentTools: 2, waveNoneStreak: 2, lastText: "阶段汇报。" });
+  assert.equal(waveCheckpoint.action, "continue");
+  assert.equal(waveCheckpoint.reason, "todo_force_refresh");
   assert.equal(
     decideContinuation({ ...base, pendingTodos: 0, longRunRequested: true, noProgress: 3, noProgressFuse: 3, lastText: "DONE: 全部完成。" }).reason,
     "no_progress",
@@ -907,10 +910,14 @@ assert.equal(decideContinuation({ ...base, segmentTools: 3 }).reason, "checkpoin
   }
   const reasons = receipts.filter((r: any) => r.data?.event === "continuation").map((r: any) => r.data?.reason);
   assert.ok(reasons.includes("stale_todo"), "陈旧 todo 首次应纠正续跑一次");
-  assert.equal(last?.continue, undefined, "todo 陈旧时不得无限续跑");
-  const staleReceipt = receipts.filter((r: any) => r.data?.event === "decision_stop").at(-1);
-  assert.equal(staleReceipt?.data?.reason, "stale_todo_unrefreshed", "应以 stale_todo_unrefreshed 停而非继续");
-  assert.equal(staleReceipt?.data?.todo_stale, true, "回执必须标注 todo 陈旧");
+  // 2026-12-24 owner：todo 陈旧且提醒过仍不刷 → 不停，改发 todo_force_refresh。
+  assert.equal(last?.continue, true, "todo 陈旧时不停，继续强制刷新");
+  assert.ok(reasons.includes("todo_force_refresh"), "提醒过仍陈旧应转 todo_force_refresh");
+  assert.equal(
+    receipts.filter((r: any) => r.data?.event === "decision_stop" && /stale_todo|unrefreshed|_stuck/.test(String(r.data?.reason))).length,
+    0,
+    "不得以 todo 未对齐停止",
+  );
 }
 ctx.sessionManager = { getBranch: () => [] };
 await emit("session_start", {});
@@ -1282,25 +1289,20 @@ assert.equal(
   decideContinuation({ ...base, pendingTodos: 0, lastText: "DONE: 夜间渲染作业仍在等待 WP 设备恢复。", doneRunningNudged: true }).reason,
   "done",
 );
-// 2026-12-22 误拦警告优化：todo 长期不降但正文明确在等外部条件 → 先登记 bg_watch，登记后安静收口
+// 2026-12-24 owner：todo 停滞即使正文在等外部条件也不停，统一转 todo_force_refresh（预算/墙钟仍兜底）
 {
   const waitStatus = "▸ 现状（15:20 CST）：WP 仍 offline（Host is down），窗口外只探测不落写。todo #7 已按现状重写。";
   assert.equal(
     decideContinuation({ ...base, pendingTodos: 2, todoNoProgress: true, todoProgressNudged: true, lastText: waitStatus }).reason,
-    "wait_register",
+    "todo_force_refresh",
   );
   assert.equal(
-    decideContinuation({ ...base, pendingTodos: 2, todoNoProgress: true, todoProgressNudged: true, waitRegisterNudged: true, lastText: waitStatus }).reason,
-    "external_wait",
+    decideContinuation({ ...base, pendingTodos: 2, todoNoProgress: true, todoProgressNudged: true, waitRegisterNudged: true, lastText: waitStatus }).action,
+    "continue",
   );
-  assert.equal(
-    decideContinuation({ ...base, pendingTodos: 2, todoNoProgress: true, todoProgressNudged: true, waitRegisterNudged: true, bgRunning: 1, lastText: waitStatus }).reason,
-    "bg_wait",
-  );
-  // 不是等待的普通 todo 停滞仍按原警告门停下
   assert.equal(
     decideContinuation({ ...base, pendingTodos: 2, todoNoProgress: true, todoProgressNudged: true, lastText: "还在检查代码，暂无结论。" }).reason,
-    "todo_no_progress_unrefreshed",
+    "todo_force_refresh",
   );
 }
 // 2026-12-22：剩余 todo 明确等未来时间窗/触发条件时，DONE 安静收口（不误报 todo 未清）
@@ -1376,8 +1378,8 @@ assert.equal(
   assert.equal((await emit("agent_before_settle", snapshot()))?.continue, true);
   assert.equal(receipts.at(-2)?.data.reason, "stale_todo");
   transcript.push(todoMsg(2, openTodos(2)), ...workMessages(2));
-  assert.equal(await emit("agent_before_settle", snapshot()), undefined, "完全不刷新/重复 list 必须停");
-  assert.equal(receipts.at(-1)?.data.reason, "stale_todo_unrefreshed");
+  assert.equal((await emit("agent_before_settle", snapshot()))?.continue, true, "完全不刷新/重复 list 不停，强制刷新");
+  assert.equal(receipts.at(-2)?.data.reason, "todo_force_refresh");
   const nextTasks = openTodos(2);
   nextTasks[0].status = "completed";
   nextTasks[1].status = "in_progress";
@@ -1389,7 +1391,8 @@ assert.equal(
   ctx.sessionManager = { getBranch: () => transcript.map((message) => ({ type: "message", message })) };
   assert.equal((await emit("agent_before_settle", settle("阶段汇报。")))?.continue, true);
   assert.equal(receipts.at(-2)?.data.reason, "stale_todo");
-  assert.equal(await emit("agent_before_settle", settle("阶段汇报。")), undefined);
+  assert.equal((await emit("agent_before_settle", settle("阶段汇报。")))?.continue, true, "提醒后仍陈旧：不停，强制刷新");
+  assert.equal(receipts.at(-2)?.data.reason, "todo_force_refresh");
   delete ctx.sessionManager;
 }
 

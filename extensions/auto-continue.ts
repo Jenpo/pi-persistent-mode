@@ -545,8 +545,8 @@ export const STOP_LABEL: Record<string, string> = {
   done: "已完成", done_long_run_settled: "已完成", done_unverified: "完成但未验收", done_verify_failed: "验收失败",
   done_with_pending_todos: "完成但 todo 未清", bg_wait: "后台等待中（完成会自动唤醒）", blocker: "受阻",
   authorization_ask: "等你授权", owner_question_repeat: "等你回答", pacing_stop: "你让停", stop_latched: "停止锁",
-  done_wait: "已完成（剩余待办等外部条件）", external_wait: "外部条件等待中",
-  disabled: "自动续跑关闭", budget: "续跑次数用完", wall_clock: "超时", no_progress: "无进展熔断", wave_none_fuse: "空转熔断",
+  done_wait: "已完成（剩余待办等外部条件）",
+  disabled: "自动续跑关闭", budget: "续跑次数用完", wall_clock: "超时", no_progress: "无进展熔断",
   "outcome:error": "出错", "outcome:error_fatal": "出错（不可重试）", settled: "本段结束", rotate_session: "已轮转新会话", subagent_pending: "等子代理",
 };
 export function stopLabel(reason: string): string { return STOP_LABEL[reason] ?? reason; }
@@ -784,13 +784,10 @@ export const TODO_NOOP_WINDOW_MS = 5 * 60 * 1000;
 /** 同一 todo 语义下多久没动才算「陈旧」（与 bin/todo_hygiene_audit.py 同源）。 */
 export const TODO_STALE_TOOLS = 24;
 /**
- * 2026-11-03：连续多少次「续跑但 todo 未完成数没降」(wave_none) 就停。
+ * 连续多少次「续跑但 todo 未完成数没降」(wave_none) 后从 checkpoint 切到强制刷新提示。
  *
- * 2026-11-05：该熔断不再对「todo 已按指令刷过」的续跑计数。旧逻辑里 tail 门逼刷新 → 模型照刷
- * → 未完成数没降（还在同一单元）→ wave_none_streak=2 → 熔断停，等于「听话刷了也判空转」。
- * 真正空转由 todo_no_progress（同指纹 12 次没降）与 no_progress 兜底。
- * 旧逻辑靠 same_reason 熔断（5 次同理由）兜底，但理由在 checkpoint/pending_todos 间轮换，
- * 熔断几乎不触发 → 空转烧 token。wave_none 连续 2 次即判无进展，收回控制权。
+ * 2026-12-24/25 owner：todo 未对齐不许停，只能再发提示逼刷新（todo_force_refresh，无次数上限；
+ * 预算/墙钟/no_progress 仍兜底）——wave_none 不再熔断停止，也不再向 owner 发停止告警。
  */
 export const WAVE_NONE_FUSE = 2;
 
@@ -923,9 +920,6 @@ export function decideContinuation(input: ContinuationInput): ContinuationDecisi
     if (input.runUntilWrapupNudged) return { action: "stop", reason: "run_until_deadline" };
   }
 
-  // 外部条件等待（设备离线/定时窗口/训练运行中等）；已结束的等待措辞先剔除。
-  const waitingNow = WAIT_HINT.test(text.replace(WAIT_ENDED, ""));
-
   // 非 D4 的 owner 问句先纠正一次，不把技术/方案/业务选择交回 owner（最多纠正两次）。
   if (input.ownerQuestion) {
     if (!input.questionNudged) return { action: "continue", reason: "owner_question" };
@@ -976,7 +970,8 @@ export function decideContinuation(input: ContinuationInput): ContinuationDecisi
   // 先限制陈旧纠正，再考虑验收/长跑等信号，不能靠其他 nudge 绕过陈旧门。
   if (input.pendingTodos > 0 && input.staleTodo) {
     if (!input.staleNudged) return { action: "continue", reason: "stale_todo" };
-    return { action: "stop", reason: "stale_todo_unrefreshed" };
+    // 2026-12-24 owner：todo 未对齐不许停，只能再发提示逼刷新（todo_force_refresh，无次数上限；预算/墙钟仍兜底）。
+    return { action: "continue", reason: "todo_force_refresh" };
   }
 
   // todo 刷新三连门（owner 2026-10-29「todo 经常不刷新」实测）：
@@ -984,22 +979,14 @@ export function decideContinuation(input: ContinuationInput): ContinuationDecisi
   // ② 干着不刷新：同一语义下连续非 todo 工具且未完成数没降 → 要求按真实进度刷；
   // ③ 尾段不刷新：本轮收尾仍挂 pending，且同指纹下已积累 ≥TODO_TAIL_TOOLS 次非 todo 工具
   //    （即刷新过但没推进）→ 收尾前必须先对齐。刚刷过的会话不再被这扇门拦（2026-11-05）。
-  // 三扇门各自只纠正一次；第二次仍不动就停（不再用续跑烧预算）。
+  // 三扇门各自只纠正一次；第二次仍不动也不停，继续强制刷新 todo（预算/墙钟/no_progress 仍兜底）。
   if (input.pendingTodos > 0 && input.todoNeverStarted) {
     if (!input.todoStartedNudged) return { action: "continue", reason: "todo_never_started" };
-    return { action: "stop", reason: "todo_never_started_unrefreshed" };
+    return { action: "continue", reason: "todo_force_refresh" };
   }
   if (input.pendingTodos > 0 && input.todoNoProgress) {
-    // 2026-12-22：todo 长期不降是因为在等外部条件（设备离线/夜窗/训练运行中）时，
-    // 旧逻辑反复警告「todo 未与真实进度对齐」并停机；改为先要求 bg_watch 登记，
-    // 登记过仍等待就按 external_wait 安静收口（不是失败警告）。
-    if (waitingNow) {
-      if ((input.bgRunning ?? 0) > 0) return { action: "stop", reason: "bg_wait" };
-      if (!input.waitRegisterNudged) return { action: "continue", reason: "wait_register" };
-      return { action: "stop", reason: "external_wait" };
-    }
     if (!input.todoProgressNudged) return { action: "continue", reason: "todo_no_progress" };
-    return { action: "stop", reason: "todo_no_progress_unrefreshed" };
+    return { action: "continue", reason: "todo_force_refresh" };
   }
   // 2026-11-05：尾部门只在「刷新过但没推进」时才拦。实测 7 天 16 次 tail 门，gap 全在 8-14，
   // 其中 8 次是模型刚按上一轮指令刷过 todo（gap 归 0-1）却又被同一扇门再拦一次——空刷不是停滞，
@@ -1011,7 +998,7 @@ export function decideContinuation(input: ContinuationInput): ContinuationDecisi
     (input.todoToolsSameFingerprint ?? 0) >= TODO_TAIL_GATE_TOOLS
   ) {
     if (!input.todoTailNudged) return { action: "continue", reason: "todo_tail_unrefreshed" };
-    return { action: "stop", reason: "todo_tail_unrefreshed_stuck" };
+    return { action: "continue", reason: "todo_force_refresh" };
   }
 
   // 2026-12-20（OMP A/B 实测：同题 Pi 任务 B 13 轮/27 次工具轮询 vs OMP 2 轮）：
@@ -1060,14 +1047,15 @@ export function decideContinuation(input: ContinuationInput): ContinuationDecisi
     // 2026-12-18：owner 连打「继续」的机制原因（40 会话回放：272 次 decision_stop done 里
     // 136 次是 long_run=true 且 pending_todos=0）：长跑轮里模型把 todo 做完就写 DONE:，
     // 续跑门立刻停一次 → 每完成一段就要 owner 手打「继续」。长跑轮（本轮用户明确要求不要停）
-    // 里把 DONE: 当「本段收口」而不是「任务终结」，让 wave_none_fuse / no_progress / checklist
-    // / 预算继续兜底：既不空转（todo 不动两次即 wave_none_fuse 停），也不让 owner 一步一停。
+    // 里把 DONE: 当「本段收口」而不是「任务终结」，让 todo_force_refresh / no_progress / checklist
+    // / 预算继续兜底：既不空转（todo 不动时转强制刷新提示，不停止），也不让 owner 一步一停。
     // 非长跑轮、且已验收时才允许立刻 done（上面的 verify_first/done_unverified/矛盾切断仍先走）。
     if (input.longRunRequested) {
       // 2026-12-19：done_long_run 有界。旧写法只靠 no_progress(3) 兜底 → 每完成一个任务
       // 最多白烧 3 轮（todo 已清零时 wave_none 不计，no_progress 才拦）。改成最多续 1 轮：
       // 给模型一次「复核原始目标是否真做完」的机会，第二次 DONE 即收口。
-      if ((input.waveNoneStreak ?? 0) >= WAVE_NONE_FUSE) return { action: "stop", reason: "wave_none_fuse" };
+      if ((input.waveNoneStreak ?? 0) >= WAVE_NONE_FUSE)
+        return { action: "continue", reason: "todo_force_refresh" };
       const fuseLong = input.noProgressFuse ?? NO_PROGRESS_FUSE;
       if (input.noProgress >= fuseLong) return { action: "stop", reason: "no_progress" };
       if ((input.doneLongRunContinues ?? 0) >= DONE_LONG_RUN_MAX_CONTINUES)
@@ -1134,13 +1122,13 @@ export function decideContinuation(input: ContinuationInput): ContinuationDecisi
   const checkpointMax = input.checkpointMax ?? DEFAULT_CHECKPOINT_MAX;
   // 复审：失败调用也算过 segmentTools 就能无限续命（反复试错不算进展）。
   // 只有本段真有成功工具、且 todo 不陈旧时，才把阶段汇报当未收工。
-  // 2026-11-03：本段没有任何 todo 语义变化、且上一波是 wave_none 时，说明“干活”没有落到任务板上；
-  // 连续 WAVE_NONE_FUSE 次即停（见下方 waveNoneStreak 判定），不再靠 same_reason 5 次兜底。
-  if (segmentTools > 0 && !input.staleTodo && input.used < checkpointMax
-      && (input.waveNoneStreak ?? 0) < WAVE_NONE_FUSE) {
+  // 2026-12-24/25 owner：todo 未对齐不许停，只能再发提示逼刷新（todo_force_refresh，无次数上限）。
+  // 连续 WAVE_NONE_FUSE 次 wave_none 后把 checkpoint 换成 todo_force_refresh，不再停（预算/墙钟/no_progress 仍兜底）。
+  if (segmentTools > 0 && !input.staleTodo && input.used < checkpointMax) {
+    if ((input.waveNoneStreak ?? 0) >= WAVE_NONE_FUSE)
+      return { action: "continue", reason: "todo_force_refresh" };
     return { action: "continue", reason: "checkpoint" };
   }
-  if ((input.waveNoneStreak ?? 0) >= WAVE_NONE_FUSE) return { action: "stop", reason: "wave_none_fuse" };
 
   // 2026-11-28：NEXT_ACTION 修好后在真实语料才首次命中（近 14 天旧正则 0 次），必须和 checkpoint
   // 同一条纪律——续跑要由上一段的真实工具「挣得」，否则模型可以只写「下一步：修复 X」空转到同理由熔断。
@@ -1188,7 +1176,7 @@ export function isLongRunGrant(text: string): boolean {
  * 实测 7 天 435 次 owner 手动「继续」里 155 次（55%）紧跟在 done 收口后：普通任务不开长跑 →
  * 模型一写 DONE 就停 → owner 一步一敲。Claude 侧同一任务是「一直做到做完」。
  * 只排除三类：①咨询/讨论（要方案/对比/解释/看看，答完即交付）；②显式停顿/禁令；③无动作词的纯问句。
- * 熔断全部保留（wave_none_fuse / no_progress / same_reason_loop / 预算 / 墙钟），
+ * 熔断全部保留（no_progress / same_reason_loop / 预算 / 墙钟；todo 未对齐转 todo_force_refresh 不停），
  * 隐式长跑不是无限跑：有进展就一直做，没进展照样停。
  * 关闭：PI_AUTO_CONTINUE_IMPLICIT_LONG_RUN=0。
  */
@@ -1536,8 +1524,8 @@ export function nudge(
       "- 结论逐条附来源 URL 或文件路径；找不到就写「没找到」，不要补编。确实只关本地、不需要外搜，就在 DONE 里写一句「未外搜：<原因>」。"],
     blocker_nudge_2: [head("仍挂着未完成项，BLOCKED 不能当收口。"),
       "- 挑一条不受阻的 todo 直接推进；同一处连续两次受阻就换路径或缩小子任务；全部只剩外部条件时写 `BLOCKED: <根因> <触发条件>`。"],
-    wave_none_fuse: [head(`连续 ${WAVE_NONE_FUSE} 次续跑都没让 todo 未完成数下降。`),
-      "- 停止空转：逐条核对 todo 与真实产物（做完的 completed、半成的改 description、不再做的 delete），把剩余工作压成 ≤3 条可验收单元后写 `DONE:`；需要等外部条件的写 `BLOCKED: <条件>`。"],
+    todo_force_refresh: [head("todo 未与真实进度对齐：本轮先按证据重写 todo，再继续推进。"),
+      "- 逐条核对未完成项：做完的 completed（附证据）、半成的改 description、不再做的 delete；刷完在同一轮直接发下一条工具调用，不要停下汇报，也不要等 owner。"],
     stale_todo: [head(`todo 语义已 ${STALE_TODO_TOOLS}+ 次工具未更新：先按真实进度核对。`),
       "- 做完的 completed（附证据），未完成的补 description/依赖或写 BLOCKED；勿伪造完成。"],
     todo_never_started: [head("todo 有未完成项，但本轮还没建板/写板。"),
@@ -1606,7 +1594,8 @@ export function nudge(
 /** 连续同理由续跑的升级/熔断（2026-11-01）。纯函数，便于单测。 */
 /** 2026-12-24：有界长跑理由不计入同理由熔断（仍受 todo/无进展/预算等其它熔断约束）。 */
 export function isBoundedLongRunReason(reason: string): boolean {
-  return reason === "long_run" || reason === "done_long_run" || reason === "run_until" || reason === "run_until_next";
+  // 2026-12-24：todo_force_refresh 也豁免——owner 规定 todo 未对齐不许停，只能继续发刷新提示。
+  return reason === "long_run" || reason === "done_long_run" || reason === "run_until" || reason === "run_until_next" || reason === "todo_force_refresh";
 }
 
 export function nextReasonStreak(
@@ -2950,31 +2939,14 @@ export default function autoContinue(pi: ExtensionAPI) {
       if (decision.reason === "same_reason_loop" && ctx?.hasUI) {
         notifyCtx(ctx, `自动续跑停止：同一理由连续 ${sameContinueReasonRun} 次，已要求换路或写 BLOCKED`, "warning");
       }
-      if (decision.reason === "wave_none_fuse" && ctx?.hasUI) {
-        notifyCtx(ctx, `自动续跑停止：连续 ${WAVE_NONE_FUSE} 次续跑都没推动 todo（空转），先把 todo 对齐真实进度再继续`, "warning");
-      }
       if (decision.reason === "done_unverified" && ctx?.hasUI) {
         notifyCtx(ctx, "DONE 但改过文件未通过验收，按未验证收口", "warning");
-      }
-      if (decision.reason === "stale_todo_unrefreshed" && ctx?.hasUI) {
-        notifyCtx(ctx, "todo 连续没刷新：已停止续跑，先把 todo 和真实进度对齐再继续", "warning");
-      }
-      if (
-        (decision.reason === "todo_never_started_unrefreshed" ||
-          decision.reason === "todo_no_progress_unrefreshed" ||
-          decision.reason === "todo_tail_unrefreshed_stuck") &&
-        ctx?.hasUI
-      ) {
-        notifyCtx(ctx, "todo 仍未与真实进度对齐：已停止续跑，请先刷新 todo 再继续", "warning");
       }
       if (decision.reason === "rotate_session" && uiOk(ctx)) {
         notifyCtx(ctx, `会话已轮转：交接写入 ${rotateHandoff}；请开新会话读该文件继续（本会话停止自动续跑）`, "info");
       }
       if (decision.reason === "bg_wait" && uiOk(ctx)) {
         notifyCtx(ctx, `后台任务在跑（${bgRunning} 个）：已让出续跑，完成通知会自动唤醒本会话核对产物`, "info");
-      }
-      if (decision.reason === "external_wait" && uiOk(ctx)) {
-        notifyCtx(ctx, "外部条件未满足：已安静收尾（不是故障）；建议用 bg_watch 登记条件，满足后自动唤醒", "info");
       }
       if ((decision.reason === "subagent_pending" || decision.reason === "done_with_pending_subagent") && ctx?.hasUI) {
         notifyCtx(ctx, `子代理未回收：${[...pendingSubagents].join(", ")}`, "warning");
@@ -3001,6 +2973,7 @@ export default function autoContinue(pi: ExtensionAPI) {
       decision.reason === "todo_tail_unrefreshed" ||
       decision.reason === "stale_todo" ||
       decision.reason === "todo_no_progress" ||
+      decision.reason === "todo_force_refresh" ||
       Boolean(todoState.pendingDecreased) ||
       semanticUpdate;
     waveNoneStreak = waveKnown && !wave && !todoMoved ? waveNoneStreak + 1 : 0;

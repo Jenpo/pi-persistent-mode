@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- Remove todo-staleness stop interceptions (owner 2026-12-24/25): todos that
+  are stale, never created, not progressing, or unrefreshed at closeout now
+  always continue with a `todo_force_refresh` nudge instead of stopping
+  (`stale_todo_unrefreshed`, `todo_never_started_unrefreshed`,
+  `todo_no_progress_unrefreshed`, `todo_tail_unrefreshed_stuck`) or warning
+  `todo 连续没刷新：已停止续跑…`. The `wave_none` fuse likewise switches from
+  `checkpoint` to `todo_force_refresh` instead of stopping as `wave_none_fuse`
+  and no longer emits the owner warning. `todo_force_refresh` is exempt from
+  `same_reason_loop`; budget, wall clock, and generic `no_progress` remain
+  bounded backstops. The `external_wait`/`wait_register` detour for
+  `todo_no_progress` was removed since todo gates never stop; external-wait
+  `BLOCKED`/`DONE` handling still routes to `wait_register`.
 - Fix `rotate_session` repeatedly stopping the same session: persist
   `rotated_at` and treat rotation as a one-time handoff per session.
 - Notify when stopping with `bg_wait`, so users know completion notifications
